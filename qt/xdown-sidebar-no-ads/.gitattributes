@@ -1,0 +1,4 @@
+# Match the sources used in the installed theme when rebuilding.
+stylesheet.qss text eol=crlf
+config.json text eol=crlf
+*.qbtheme binary

@@ -1,0 +1,14 @@
+/* Suppress the promotion label even if XDown restores its dimensions. */
+MainWindow QWidget#centralWidget QSplitter QLabel[openExternalLinks="true"][wordWrap="true"] {
+    qproperty-text: "";
+    qproperty-textFormat: PlainText;
+    qproperty-textInteractionFlags: NoTextInteraction;
+    color: transparent;
+    min-height: 0px;
+    max-height: 0px;
+    min-width: 0px;
+    max-width: 0px;
+    border: 0px;
+    margin: 0px;
+    padding: 0px;
+}
