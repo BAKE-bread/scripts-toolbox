@@ -2,7 +2,7 @@
 // @name         X 原图归档助手
 // @name:en      X Original Image Archiver
 // @namespace    https://github.com/BAKE-bread/scripts-toolbox
-// @version      3.0.0
+// @version      3.1.0
 // @description  批量归档 X（Twitter）喜欢列表与用户主页媒体的原图（name=orig）；兼容新旧两版前端；支持敏感图、引用图、图视频混合贴、低清图升级、关注复检取赞、双份冗余存储，并可加宽瀑布流。
 // @description:en  Batch-archive original-resolution (name=orig) images from your X (Twitter) likes and profile media tabs. Works on both old and new X frontends; handles sensitive/quoted/mixed posts, low-res upgrade, redundant storage, and a wider timeline.
 // @author       BAKE-bread
@@ -18,6 +18,8 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_deleteValue
+// @grant        GM_listValues
 // @grant        unsafeWindow
 // @run-at       document-idle
 // @noframes
@@ -32,6 +34,11 @@
   const CONFIG = {
     VERSION: 1, // 保持 v1 键名，无缝继承历史数据与 origCache
     BATCH_LIMIT: 100,
+    BATCH_LIMIT_MIN: 10,
+    BATCH_LIMIT_MAX: 500,
+    COMMIT_DEBOUNCE_MS: 800,
+    BACKUP_EVERY_N_COMMITS: 5,
+    RENDER_MIN_INTERVAL_MS: 220,
     GAP_MIN_MS: 1000,
     GAP_DEFAULT_SEC: 2,
     CDN_GAP_MS: 320,
@@ -509,9 +516,10 @@
    * 2) 旧版 X：回退定位 #react-root Redux Store -> entities.tweets.entities[id]
    */
   const XStore = {
-    _relayEnv: null,
+    _relayEnvs: [],
     _reduxStore: null,
     _triedAt: 0,
+    _missCount: 0,
 
     _getPageDoc() {
       return typeof unsafeWindow !== 'undefined' && unsafeWindow.document ? unsafeWindow.document : document;
@@ -520,17 +528,21 @@
     _relayHasTweets(env) {
       try {
         const ids = env.getStore().getSource().getRecordIDs();
-        return ids.some(k => k.startsWith('TweetResults:'));
+        return ids.some(k => k.startsWith('TweetResults:') || k.startsWith('Tweet:'));
       } catch {
         return false;
       }
     },
 
-    _locateStores() {
-      // X 目前新旧两版前端灰度并存：新版推文在 Relay，旧版在 Redux；且页面另有 Grok 等小型 Relay 环境。
-      // 因此只有「含 TweetResults 的 Relay」或「含 tweets 的 Redux」才算命中，否则每 1.5s 重新搜索。
-      if (XStore._reduxStore || XStore._relayEnv) return; // 仅在确认含推文时才会赋值
-      if (Date.now() - XStore._triedAt < 1500) return;
+    _hasActiveTweetStore() {
+      if (XStore._reduxStore) return true;
+      return XStore._relayEnvs.some(env => XStore._relayHasTweets(env));
+    },
+
+    _locateStores({ force = false } = {}) {
+      if (XStore._hasActiveTweetStore()) return;
+      const cooldown = Math.min(6000, 1200 * Math.pow(2, Math.min(XStore._missCount, 3)));
+      if (!force && Date.now() - XStore._triedAt < cooldown) return;
       XStore._triedAt = Date.now();
       try {
         const doc = XStore._getPageDoc();
@@ -539,10 +551,11 @@
         if (legacyRoot) roots.push(legacyRoot);
         for (const ch of doc.body?.children || []) {
           if (ch.tagName === 'DIV' && Object.keys(ch).some(k => k.startsWith('__reactFiber$') || k.startsWith('__reactContainer$'))) {
-            roots.push(ch);
+            if (!roots.includes(ch)) roots.push(ch);
           }
         }
 
+        const seenEnvs = new Set(XStore._relayEnvs);
         for (const el of roots) {
           const fk = Object.keys(el).find(k => k.startsWith('__reactContainer$') || k.startsWith('__reactFiber$'));
           if (!fk) continue;
@@ -561,20 +574,27 @@
             const p = f.memoizedProps;
             if (p && typeof p === 'object') {
               const v = p.value;
-              const envCand = v?.environment || v;
-              const envCand2 = p.environment;
-              for (const env of [envCand, envCand2]) {
-                if (env && typeof env.getStore === 'function' && typeof env.getStore()?.getSource === 'function' && XStore._relayHasTweets(env)) {
-                  XStore._relayEnv = env;
-                  return;
+              for (const env of [v?.environment, v, p.environment]) {
+                if (
+                  env &&
+                  typeof env === 'object' &&
+                  !seenEnvs.has(env) &&
+                  typeof env.getStore === 'function' &&
+                  typeof env.getStore()?.getSource === 'function'
+                ) {
+                  seenEnvs.add(env);
+                  XStore._relayEnvs.push(env);
                 }
               }
-              const reduxCand = p.store || v?.store || f.stateNode?.store;
-              if (!XStore._reduxStore && reduxCand && typeof reduxCand.getState === 'function') {
-                const st = reduxCand.getState();
-                if (st?.entities?.tweets?.entities) {
-                  XStore._reduxStore = reduxCand;
-                  return;
+              if (!XStore._reduxStore) {
+                const reduxCand = p.store || v?.store || f.stateNode?.store;
+                if (reduxCand && typeof reduxCand.getState === 'function') {
+                  const st = reduxCand.getState();
+                  if (st?.entities?.tweets?.entities) {
+                    XStore._reduxStore = reduxCand;
+                    XStore._missCount = 0;
+                    return;
+                  }
                 }
               }
             }
@@ -582,16 +602,36 @@
             if (f.child) stack.push(f.child);
           }
         }
-      } catch {}
+        if (XStore._hasActiveTweetStore()) {
+          XStore._missCount = 0;
+        } else {
+          XStore._missCount++;
+        }
+      } catch {
+        XStore._missCount++;
+      }
     },
 
     hasStore() {
       XStore._locateStores();
-      return Boolean(XStore._relayEnv || XStore._reduxStore);
+      return XStore._hasActiveTweetStore();
     },
 
-    _readFromRelay(tweetId) {
-      const source = XStore._relayEnv?.getStore?.()?.getSource?.();
+    async ensureReady(ctrl, timeoutMs = 2000) {
+      XStore._locateStores({ force: true });
+      if (XStore._hasActiveTweetStore()) return true;
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (ctrl) await ctrl.wait(150);
+        else await Utils.sleep(150);
+        XStore._locateStores({ force: true });
+        if (XStore._hasActiveTweetStore()) return true;
+      }
+      return false;
+    },
+
+    _readFromRelayEnv(env, tweetId) {
+      const source = env?.getStore?.()?.getSource?.();
       if (!source) return null;
       const rootRec = source.get(`TweetResults:${tweetId}`) || source.get(`Tweet:${tweetId}`);
       if (!rootRec) return null;
@@ -622,21 +662,42 @@
       };
       const mediaListOf = t => {
         if (!t) return [];
-        let list = derefList(t.media_entities2);
-        if (!list.length) {
-          const legacy = deref(t.legacy);
-          const ext = deref(legacy?.extended_entities);
-          const ent = deref(legacy?.entities);
-          list = derefList(ext?.media);
-          if (!list.length) list = derefList(ent?.media);
+        // 合并 media_entities2 与 legacy.extended_entities / entities，避免 stub 缺 media_url_https 导致漏图
+        const legacy = deref(t.legacy);
+        const ext = deref(legacy?.extended_entities);
+        const ent = deref(legacy?.entities);
+        const combined = [
+          ...derefList(t.media_entities2),
+          ...derefList(ext?.media),
+          ...derefList(ent?.media),
+        ];
+        if (combined.length) return combined;
+        // 转推帖的媒体位于 retweeted_status_result 内
+        const rt = deref(t.retweeted_status_result) || deref(legacy?.retweeted_status_result);
+        const rtTweet = rt ? tweetOf(rt) : null;
+        if (rtTweet && rtTweet !== t) {
+          const rtLegacy = deref(rtTweet.legacy);
+          return [
+            ...derefList(rtTweet.media_entities2),
+            ...derefList(deref(rtLegacy?.extended_entities)?.media),
+            ...derefList(deref(rtLegacy?.entities)?.media),
+          ];
         }
-        return list;
+        return [];
       };
       const quotedOf = t => {
         if (!t) return null;
         const legacy = deref(t.legacy);
         const q = deref(t.quoted_tweet_results) || deref(t.quoted_status_result) || deref(legacy?.quoted_status_result);
-        return q ? tweetOf(q) : null;
+        if (q) return tweetOf(q);
+        const rt = deref(t.retweeted_status_result) || deref(legacy?.retweeted_status_result);
+        const rtTweet = rt ? tweetOf(rt) : null;
+        if (rtTweet && rtTweet !== t) {
+          const rtLegacy = deref(rtTweet.legacy);
+          const rq = deref(rtTweet.quoted_tweet_results) || deref(rtTweet.quoted_status_result) || deref(rtLegacy?.quoted_status_result);
+          return rq ? tweetOf(rq) : null;
+        }
+        return null;
       };
 
       let isQuoted = false;
@@ -674,7 +735,6 @@
               });
             }
           }
-          return;
         }
       };
 
@@ -688,6 +748,14 @@
       return { ownPhotos, ownHasVideo, quotedPhotos, quotedHasVideo };
     },
 
+    _readFromRelay(tweetId) {
+      for (const env of XStore._relayEnvs) {
+        const res = XStore._readFromRelayEnv(env, tweetId);
+        if (res) return res;
+      }
+      return null;
+    },
+
     _readFromRedux(tweetId) {
       const tweets = XStore._reduxStore?.getState?.()?.entities?.tweets?.entities;
       const tweet = tweets?.[tweetId];
@@ -695,6 +763,7 @@
 
       const parseArr = (arr, quoted) => {
         const photos = [];
+        const seenMids = new Set();
         let hasVideo = false;
         if (!Array.isArray(arr)) return { photos, hasVideo };
         for (const m of arr) {
@@ -703,6 +772,9 @@
           if (m.type === 'photo' && m.media_url_https) {
             const orig = MediaURL.originalPreferred(m.media_url_https);
             if (!orig) continue;
+            const mid = MediaURL.mediaId(orig);
+            if (seenMids.has(mid)) continue;
+            seenMids.add(mid);
             photos.push({
               index: photos.length + 1,
               url: orig,
@@ -715,10 +787,13 @@
         return { photos, hasVideo };
       };
 
-      const own = parseArr(tweet.extended_entities?.media || tweet.entities?.media, false);
+      const targetTweet = tweet.retweeted_status_id_str && tweets[tweet.retweeted_status_id_str]
+        ? tweets[tweet.retweeted_status_id_str]
+        : tweet;
+      const own = parseArr(targetTweet.extended_entities?.media || targetTweet.entities?.media, false);
       let quoted = { photos: [], hasVideo: false };
-      if (tweet.quoted_status_id_str && tweets[tweet.quoted_status_id_str]) {
-        const qt = tweets[tweet.quoted_status_id_str];
+      if (targetTweet.quoted_status_id_str && tweets[targetTweet.quoted_status_id_str]) {
+        const qt = tweets[targetTweet.quoted_status_id_str];
         quoted = parseArr(qt.extended_entities?.media || qt.entities?.media, true);
       }
       return {
@@ -732,7 +807,10 @@
     readTweetMedia(tweetId) {
       try {
         XStore._locateStores();
-        if (XStore._relayEnv) return XStore._readFromRelay(tweetId);
+        if (XStore._relayEnvs.length) {
+          const fromRelay = XStore._readFromRelay(tweetId);
+          if (fromRelay) return fromRelay;
+        }
         if (XStore._reduxStore) return XStore._readFromRedux(tweetId);
         return null;
       } catch {
@@ -745,12 +823,21 @@
   // 5. 健壮双份冗余 ACID 存储层 (Store) —— 兼容 v1.5/v2.x 全部历史数据
   // =========================================================================
   const Store = {
+    _preImportCache: new Map(),
+    _commitsSinceBackup: new Map(),
+    _pendingCommitTimer: null,
+    _pendingCommitArgs: null,
+
     keyPrimary(scope) {
       return `xla-v${CONFIG.VERSION}-${scope}`;
     },
 
     keyBackup(scope) {
       return `xla-v${CONFIG.VERSION}-${scope}-bak`;
+    },
+
+    keyRev(scope) {
+      return `xla-v${CONFIG.VERSION}-${scope}-rev`;
     },
 
     keyPreImport(scope) {
@@ -774,6 +861,7 @@
           includeQuoted: true,
           includeReposts: false,
           includeMissingUpgrade: false,
+          batchLimit: CONFIG.BATCH_LIMIT,
         },
       };
     },
@@ -810,6 +898,17 @@
       return clean;
     },
 
+    compactRecord(rec) {
+      if (!rec || !rec.done || rec.missing || Store.pendingCheck(rec)) return false;
+      if (!rec.mediaSnapshot) return false;
+      // 保留关键标量统计，释放已完成记录的巨型 mediaSnapshot（6000+ 条可省 ~3.5MB × 2）
+      if (rec.mediaSnapshot.hasVideo) rec.hasVideo = true;
+      if (rec.mediaSnapshot.hasQuotedVideo) rec.hasQuotedVideo = true;
+      if (Number.isInteger(rec.mediaSnapshot.photoSlots)) rec.photoSlots = rec.mediaSnapshot.photoSlots;
+      delete rec.mediaSnapshot;
+      return true;
+    },
+
     sanitizeRecord(id, raw) {
       if (!raw || typeof raw !== 'object' || !/^\d+$/.test(String(id))) return null;
       const parsedUrl = Utils.statusURL(raw.url || '');
@@ -827,7 +926,7 @@
           files.push(clean);
         }
       }
-      return {
+      const rec = {
         ...raw,
         id: String(id),
         author,
@@ -839,6 +938,9 @@
         counted: Boolean(raw.counted),
         outcome: typeof raw.outcome === 'string' && raw.outcome ? raw.outcome : '待处理',
       };
+      delete rec._actTs;
+      Store.compactRecord(rec);
+      return rec;
     },
 
     sanitizeState(raw) {
@@ -852,11 +954,15 @@
       out.unlikeTimes = Array.isArray(raw.unlikeTimes)
         ? [...new Set(raw.unlikeTimes.filter(t => Number.isFinite(t) && t > 0))].sort((a, b) => a - b)
         : [];
+      const rawLimit = Number(raw.prefs?.batchLimit);
       out.prefs = {
         autoUnlike: typeof raw.prefs?.autoUnlike === 'boolean' ? raw.prefs.autoUnlike : true,
         includeQuoted: typeof raw.prefs?.includeQuoted === 'boolean' ? raw.prefs.includeQuoted : true,
         includeReposts: Boolean(raw.prefs?.includeReposts),
         includeMissingUpgrade: Boolean(raw.prefs?.includeMissingUpgrade),
+        batchLimit: Number.isFinite(rawLimit)
+          ? Math.max(CONFIG.BATCH_LIMIT_MIN, Math.min(CONFIG.BATCH_LIMIT_MAX, Math.round(rawLimit)))
+          : CONFIG.BATCH_LIMIT,
       };
       if (raw.records && typeof raw.records === 'object') {
         for (const [id, rec] of Object.entries(raw.records)) {
@@ -876,6 +982,7 @@
     },
 
     load(scope) {
+      Store._preImportCache.delete(scope);
       const primary = GM_getValue(Store.keyPrimary(scope), null);
       if (Store.validateStored(primary)) {
         const clean = Store.sanitizeState(primary);
@@ -890,10 +997,14 @@
     },
 
     touchRecord(record) {
-      record.updatedAt = new Date().toISOString();
+      const now = Date.now();
+      record.updatedAt = new Date(now).toISOString();
+      record._actTs = now;
+      Store.compactRecord(record);
     },
 
     activityTime(record) {
+      if (typeof record._actTs === 'number') return record._actTs;
       const explicit = Math.max(
         ...[
           record.updatedAt,
@@ -903,7 +1014,9 @@
           record.files?.at(-1)?.completedAt,
         ].map(v => Date.parse(v || '') || 0)
       );
-      return explicit || (Date.parse(record.firstSeen || '') || 0);
+      const ts = explicit || (Date.parse(record.firstSeen || '') || 0);
+      record._actTs = ts;
+      return ts;
     },
 
     mergeRecord(base, incoming) {
@@ -935,7 +1048,7 @@
       const preferred = incomingNewer ? incoming : base;
       const fallback = incomingNewer ? base : incoming;
 
-      return {
+      const merged = {
         ...fallback,
         ...preferred,
         authorName: preferred.authorName || fallback.authorName || '',
@@ -945,38 +1058,100 @@
         counted: Boolean(base.counted || incoming.counted),
         mediaSnapshot: preferred.mediaSnapshot || fallback.mediaSnapshot,
       };
+      delete merged._actTs;
+      Store.compactRecord(merged);
+      return merged;
     },
 
-    commit(scope, state, { forceOverwrite = false, clearPreImport = false } = {}) {
+    scheduleCommit(scope, state, opts = {}) {
       if (!scope || !state) return;
+      if (Store._pendingCommitArgs && Store._pendingCommitArgs.scope !== scope) {
+        Store.flushCommit();
+      }
+      const prevOpts = Store._pendingCommitArgs?.opts || {};
+      Store._pendingCommitArgs = {
+        scope,
+        state,
+        opts: {
+          forceOverwrite: Boolean(prevOpts.forceOverwrite || opts.forceOverwrite),
+          clearPreImport: Boolean(prevOpts.clearPreImport || opts.clearPreImport),
+          syncBackup: Boolean(prevOpts.syncBackup || opts.syncBackup),
+        },
+      };
+      if (Store._pendingCommitTimer) return;
+      Store._pendingCommitTimer = setTimeout(() => {
+        Store.flushCommit();
+      }, CONFIG.COMMIT_DEBOUNCE_MS);
+    },
 
-      const onDisk = GM_getValue(Store.keyPrimary(scope), null);
-      if (Store.validateStored(onDisk) && Number.isInteger(onDisk.rev) && onDisk.rev > (state.rev || 0)) {
-        if (!forceOverwrite) {
-          const diskClean = Store.sanitizeState(onDisk);
-          if (diskClean) {
-            for (const [id, rec] of Object.entries(diskClean.records)) {
-              state.records[id] = Store.mergeRecord(rec, state.records[id]);
+    flushCommit() {
+      if (Store._pendingCommitTimer) {
+        clearTimeout(Store._pendingCommitTimer);
+        Store._pendingCommitTimer = null;
+      }
+      const args = Store._pendingCommitArgs;
+      Store._pendingCommitArgs = null;
+      if (args) {
+        Store.commit(args.scope, args.state, { ...args.opts, syncBackup: true });
+      }
+    },
+
+    commit(scope, state, { forceOverwrite = false, clearPreImport = false, syncBackup = true } = {}) {
+      if (!scope || !state) return;
+      if (Store._pendingCommitTimer && Store._pendingCommitArgs?.scope === scope) {
+        clearTimeout(Store._pendingCommitTimer);
+        Store._pendingCommitTimer = null;
+        Store._pendingCommitArgs = null;
+      }
+
+      // 轻量 rev 检查：平时仅读 1 个整数，避免每次 commit 同步反序列化 10MB 主库
+      const diskRev = Number(GM_getValue(Store.keyRev(scope), 0)) || 0;
+      if (diskRev > (state.rev || 0)) {
+        const onDisk = GM_getValue(Store.keyPrimary(scope), null);
+        if (Store.validateStored(onDisk) && Number.isInteger(onDisk.rev) && onDisk.rev > (state.rev || 0)) {
+          if (!forceOverwrite) {
+            const diskClean = Store.sanitizeState(onDisk);
+            if (diskClean) {
+              for (const [id, rec] of Object.entries(diskClean.records)) {
+                state.records[id] = Store.mergeRecord(rec, state.records[id]);
+              }
+              state.unlikeTimes = [...new Set([...diskClean.unlikeTimes, ...(state.unlikeTimes || [])])].sort((a, b) => a - b);
             }
-            state.unlikeTimes = [...new Set([...diskClean.unlikeTimes, ...(state.unlikeTimes || [])])].sort((a, b) => a - b);
           }
+          state.rev = onDisk.rev;
         }
-        state.rev = onDisk.rev;
       }
 
       state.rev = (state.rev || 0) + 1;
       state.savedAt = new Date().toISOString();
-      const payload = { ...state, _checksum: Store.computeChecksum(state) };
+
+      // 序列化前清理内存缓存字段 _actTs（不改变 state.records 引用，仅建浅拷贝）
+      const cleanRecords = {};
+      for (const [id, rec] of Object.entries(state.records || {})) {
+        Store.compactRecord(rec);
+        if ('_actTs' in rec) {
+          const { _actTs, ...rest } = rec;
+          cleanRecords[id] = rest;
+        } else {
+          cleanRecords[id] = rec;
+        }
+      }
+      const payload = { ...state, records: cleanRecords, _checksum: Store.computeChecksum(state) };
 
       GM_setValue(Store.keyPrimary(scope), payload);
+      GM_setValue(Store.keyRev(scope), payload.rev);
 
-      const verify = GM_getValue(Store.keyPrimary(scope), null);
-      if (verify && verify.rev === payload.rev && verify._checksum === payload._checksum) {
+      const sinceBak = (Store._commitsSinceBackup.get(scope) || 0) + 1;
+      if (syncBackup || sinceBak >= CONFIG.BACKUP_EVERY_N_COMMITS) {
         GM_setValue(Store.keyBackup(scope), payload);
+        Store._commitsSinceBackup.set(scope, 0);
+      } else {
+        Store._commitsSinceBackup.set(scope, sinceBak);
       }
 
       if (clearPreImport) {
         GM_setValue(Store.keyPreImport(scope), null);
+        Store._preImportCache.set(scope, null);
       }
     },
 
@@ -991,12 +1166,13 @@
     },
 
     getPreImportInfo(scope) {
+      if (Store._preImportCache.has(scope)) return Store._preImportCache.get(scope);
       const raw = GM_getValue(Store.keyPreImport(scope), null);
-      if (!Store.validateStored(raw)) return null;
-      return {
-        savedAt: raw.savedAt || '',
-        count: Object.keys(raw.records || {}).length,
-      };
+      const info = Store.validateStored(raw)
+        ? { savedAt: raw.savedAt || '', count: Object.keys(raw.records || {}).length }
+        : null;
+      Store._preImportCache.set(scope, info);
+      return info;
     },
 
     rollbackLastImport(scope) {
@@ -1004,8 +1180,47 @@
       if (!Store.validateStored(snap)) throw new Error('没有可撤销的导入快照');
       const restored = Store.sanitizeState(snap);
       if (!restored) throw new Error('导入快照已损坏');
-      Store.commit(scope, restored, { forceOverwrite: true, clearPreImport: true });
+      Store.commit(scope, restored, { forceOverwrite: true, clearPreImport: true, syncBackup: true });
       return restored;
+    },
+
+    scanPassiveProfileCaches(owner) {
+      if (typeof GM_listValues !== 'function' || !owner) return { keys: [], profiles: 0, approxBytes: 0 };
+      const prefix = `xla-v${CONFIG.VERSION}-${owner.toLowerCase()}-profile-`;
+      const allKeys = GM_listValues();
+      const baseScopes = new Set();
+      for (const k of allKeys) {
+        if (!k.startsWith(prefix)) continue;
+        if (k.endsWith('-bak') || k.endsWith('-preimport') || k.endsWith('-rev')) continue;
+        baseScopes.add(k);
+      }
+      const removableKeys = [];
+      let removableProfiles = 0;
+      let approxBytes = 0;
+      for (const baseKey of baseScopes) {
+        const val = GM_getValue(baseKey, null);
+        const recs = val && typeof val === 'object' && val.records ? Object.values(val.records) : [];
+        const hasActivity = recs.some(r => r && (r.done || (r.files && r.files.length > 0)));
+        if (hasActivity) continue;
+        removableProfiles++;
+        for (const suffix of ['', '-bak', '-preimport', '-rev']) {
+          const full = baseKey + suffix;
+          if (allKeys.includes(full)) {
+            removableKeys.push(full);
+            try { approxBytes += JSON.stringify(GM_getValue(full, null) || '').length; } catch {}
+          }
+        }
+      }
+      return { keys: removableKeys, profiles: removableProfiles, approxBytes };
+    },
+
+    deleteStorageKeys(keys) {
+      if (typeof GM_deleteValue !== 'function') return 0;
+      let removed = 0;
+      for (const k of keys) {
+        try { GM_deleteValue(k); removed++; } catch {}
+      }
+      return removed;
     },
 
     pendingCheck(record) {
@@ -1028,6 +1243,16 @@
 
     completedImage(record, img) {
       return Boolean(record.files?.some(f => MediaURL.same(f.url || f.downloadedURL, img.url)));
+    },
+
+    expectedImageCount(record, includeQuoted = true) {
+      const snap = record.mediaSnapshot;
+      if (snap && Array.isArray(snap.images)) {
+        const own = Math.max(snap.images.length, snap.hasVideo ? 0 : (snap.photoSlots || 0));
+        const quoted = includeQuoted && Array.isArray(snap.quotedImages) ? snap.quotedImages.length : 0;
+        return Math.max(record.files?.length || 0, own + quoted);
+      }
+      return record.files?.length || 0;
     },
 
     normalizeImageList(list) {
@@ -1097,13 +1322,16 @@
 
       const old = Store.savedPost(record);
       if (old?.hasVideo && !post.hasVideo && old.images.length >= post.images.length) return changed;
+      const oldTotal = old ? (old.images.length + (old.quotedImages?.length || 0)) : 0;
+      const newTotal = post.images.length + (post.quotedImages?.length || 0);
+      // 不允许低质量快照（如网格降级单图、图片变少、或未完整）覆盖已有完整快照
       if (
         old &&
         !old.incomplete &&
         !old.hasOwnSensitiveOverlay &&
         !old.hasQuotedSensitiveOverlay &&
-        post.photoSlots <= old.photoSlots &&
-        (post.incomplete || old.images.length > post.images.length)
+        !old.gridFallback &&
+        (post.gridFallback || post.incomplete || newTotal < oldTotal || (post.images.length < old.images.length && post.photoSlots <= old.photoSlots))
       ) {
         return changed;
       }
@@ -1243,6 +1471,7 @@
       const latest = Store.load(ctx.storageScope).state;
       const preSnap = { ...latest, _checksum: Store.computeChecksum(latest) };
       GM_setValue(Store.keyPreImport(ctx.storageScope), preSnap);
+      Store._preImportCache.delete(ctx.storageScope);
 
       let added = 0;
       let merged = 0;
@@ -1497,7 +1726,7 @@
       const quotedMap = new Map();
       const seenOwnIds = new Set();
       const seenQuotedIds = new Set();
-      let ownPhotoLinkCount = 0;
+      const ownPhotoIndices = new Set();
       let maxPhotoIndex = 0;
       let barePhotoLinks = 0;
       const nextOwnKey = () => (ownMap.size ? Math.max(...ownMap.keys()) + 1 : 1);
@@ -1520,7 +1749,7 @@
         }
 
         if (!isQuoted) {
-          ownPhotoLinkCount++;
+          ownPhotoIndices.add(index);
           maxPhotoIndex = Math.max(maxPhotoIndex, index);
         }
         const sources = Scanner.collectMediaUrlsFromElement(a);
@@ -1568,7 +1797,6 @@
           if (seenOwnIds.has(mid)) continue;
           seenOwnIds.add(mid);
           const k = nextOwnKey();
-          ownPhotoLinkCount = Math.max(ownPhotoLinkCount, ownMap.size + 1);
           ownMap.set(k, { index: k, url: origUrl, sources: [raw], file: MediaURL.fileName(origUrl), quoted: false });
         }
       }
@@ -1611,7 +1839,12 @@
         .map((img, i) => ({ ...img, index: i + 1 }));
       const quotedImages = [...quotedMap.values()].map((img, i) => ({ ...img, index: ownImages.length + i + 1 }));
 
-      const expectedOwnSlots = hasVideo ? Math.max(ownPhotoLinkCount, ownImages.length) : Math.max(maxPhotoIndex, ownPhotoLinkCount);
+      const domSlotCount = ownPhotoIndices.size;
+      const storeAuthoritative = Boolean(storeMedia && storeMedia.ownPhotos.length > 0 && ownImages.length >= storeMedia.ownPhotos.length);
+      const expectedOwnSlots = hasVideo
+        ? Math.max(domSlotCount, ownImages.length)
+        : Math.max(maxPhotoIndex, domSlotCount, ownImages.length);
+      const incomplete = storeAuthoritative ? false : (expectedOwnSlots > ownImages.length);
       const authorName = Scanner.findAuthorDisplayName(article, post.author);
       const likeState = Scanner.findLikeButton(article);
 
@@ -1627,7 +1860,7 @@
         hasOwnSensitiveOverlay: ownSensBtns.length > 0,
         hasQuotedSensitiveOverlay: quotedSensBtns.length > 0,
         unavailableMedia: barePhotoLinks > 0 && !expectedOwnSlots && !ownImages.length && !quotedImages.length && !hasVideo,
-        incomplete: expectedOwnSlots > ownImages.length,
+        incomplete,
         liked: likeState.liked,
       };
     },
@@ -2227,35 +2460,64 @@
       };
 
       let times = prune();
-      while (times.length >= CONFIG.UNLIKE_WINDOW_LIMIT) {
-        const remaining = Math.max(1000, Math.min(...times) + CONFIG.UNLIKE_WINDOW_MS - Date.now() + 500);
-        onStatus(`取消点赞冷却中 (${Math.ceil(remaining / 1000)}s)`);
-        Store.commit(scope, state);
-        await ctrl.wait(Math.min(remaining, 1000));
-        times = prune();
+      if (times.length >= CONFIG.UNLIKE_WINDOW_LIMIT) {
+        // 仅进入冷却前刷盘一次，禁止在每秒循环内重复写盘造成 CPU 暴涨
+        Store.commit(scope, state, { syncBackup: false });
+        while (times.length >= CONFIG.UNLIKE_WINDOW_LIMIT) {
+          const remaining = Math.max(1000, Math.min(...times) + CONFIG.UNLIKE_WINDOW_MS - Date.now() + 500);
+          onStatus(`取消点赞冷却中 (${Math.ceil(remaining / 1000)}s)`);
+          await ctrl.wait(Math.min(remaining, 1000));
+          times = prune();
+        }
       }
 
       const nextGap = Math.max(0, (times.at(-1) || 0) + CONFIG.UNLIKE_GAP_MS - Date.now());
       if (nextGap > 0) await ctrl.wait(nextGap);
       ctrl.guard();
 
-      const article = Scanner.findArticle(post.id);
-      const { button, liked } = article ? Scanner.findLikeButton(article) : { button: null, liked: false };
-      if (!button || !liked) throw Utils.postError('原帖离开视区或点赞状态已变，保留记录并暂停');
+      let article = Scanner.findArticle(post.id);
+      if (!article) {
+        // 原帖在等待间隔期间被虚拟列表回收：图片已存盘，不再抛错卡死重试
+        return { status: 'offscreen' };
+      }
+      const rect = article.getBoundingClientRect();
+      if (rect.top < 0 || rect.bottom > window.innerHeight) {
+        article.scrollIntoView({ block: 'center', behavior: 'instant' });
+        await ctrl.wait(120);
+        article = Scanner.findArticle(post.id);
+        if (!article) return { status: 'offscreen' };
+      }
+
+      const { button, liked } = Scanner.findLikeButton(article);
+      if (!button) return { status: 'offscreen' };
+      if (!liked) {
+        // 原帖已处于未点赞状态（例如手动取消过或前一次已生效）：直接收尾，绝不报错重试
+        return { status: 'already-unliked' };
+      }
 
       record.outcome = '取消点赞待核实';
       Store.touchRecord(record);
       state.unlikeTimes.push(Date.now());
-      Store.commit(scope, state, { clearPreImport: true });
+      Store.commit(scope, state, { clearPreImport: true, syncBackup: true });
 
       button.click();
 
       const deadline = Date.now() + CONFIG.UNLIKE_CONFIRM_TIMEOUT_MS;
       let confirmed = false;
+      let vanishedSince = 0;
       while (Date.now() < deadline) {
         await ctrl.wait(150, { ignoreStop: true });
         const cur = Scanner.findArticle(post.id);
-        if (!cur) continue;
+        if (!cur) {
+          // 新版 X 取消点赞后可能直接把该帖从喜欢历史列表移除，持续消失 >=800ms 视为已确认
+          if (!vanishedSince) vanishedSince = Date.now();
+          else if (Date.now() - vanishedSince >= 800) {
+            confirmed = true;
+            break;
+          }
+          continue;
+        }
+        vanishedSince = 0;
         const after = Scanner.findLikeButton(cur);
         if (after.button && !after.liked) {
           confirmed = true;
@@ -2267,6 +2529,7 @@
       }
       record.outcome = successLabel;
       Store.touchRecord(record);
+      return { status: 'unliked' };
     },
   };
 
@@ -2402,6 +2665,10 @@
     historyPage: 0,
     host: null,
     root: null,
+    _renderRaf: 0,
+    _lastFullRenderAt: 0,
+    _renderTimer: null,
+    _searchTimer: null,
 
     autoUnlike() {
       const cb = App.root?.querySelector('#autoUnlike');
@@ -2423,6 +2690,14 @@
       return cb ? cb.checked : Boolean(App.state?.prefs?.includeMissingUpgrade);
     },
 
+    batchLimit() {
+      const el = App.root?.querySelector('#batchLimit');
+      const v = el ? Number(el.value) : Number(App.state?.prefs?.batchLimit);
+      return Number.isFinite(v)
+        ? Math.max(CONFIG.BATCH_LIMIT_MIN, Math.min(CONFIG.BATCH_LIMIT_MAX, Math.round(v)))
+        : CONFIG.BATCH_LIMIT;
+    },
+
     browserMode() {
       return Boolean(App.root?.querySelector('#browserMode')?.checked);
     },
@@ -2436,13 +2711,52 @@
       return Math.max(CONFIG.GAP_MIN_MS, (Number.isFinite(sec) && sec > 0 ? sec : CONFIG.GAP_DEFAULT_SEC) * 1000);
     },
 
-    setStatus(text) {
-      App.message = text;
-      App.render();
+    renderStatus() {
+      if (!App.root) return;
+      const statusEl = App.root.querySelector('#status');
+      if (statusEl && statusEl.textContent !== App.message) statusEl.textContent = App.message;
+      const badge = App.root.querySelector('#badge');
+      if (badge) {
+        const nextText = App.running ? (document.hidden ? '后台运行' : '运行中') : '就绪';
+        const nextState = App.running ? 'run' : 'idle';
+        if (badge.textContent !== nextText) badge.textContent = nextText;
+        if (badge.dataset.state !== nextState) badge.dataset.state = nextState;
+      }
     },
 
-    commitState(opts) {
-      if (App.ctx && App.state) Store.commit(App.ctx.storageScope, App.state, opts);
+    setStatus(text) {
+      App.message = text;
+      App.renderStatus();
+    },
+
+    scheduleRender() {
+      if (!App.root) return;
+      App.renderStatus();
+      if (App._renderRaf || App._renderTimer) return;
+      const elapsed = Date.now() - App._lastFullRenderAt;
+      if (App.running && elapsed < CONFIG.RENDER_MIN_INTERVAL_MS) {
+        App._renderTimer = setTimeout(() => {
+          App._renderTimer = null;
+          App._renderRaf = requestAnimationFrame(() => {
+            App._renderRaf = 0;
+            App.render();
+          });
+        }, CONFIG.RENDER_MIN_INTERVAL_MS - elapsed);
+        return;
+      }
+      App._renderRaf = requestAnimationFrame(() => {
+        App._renderRaf = 0;
+        App.render();
+      });
+    },
+
+    commitState(opts = {}) {
+      if (!App.ctx || !App.state) return;
+      if (opts.immediate) {
+        Store.commit(App.ctx.storageScope, App.state, { ...opts, syncBackup: opts.syncBackup !== false });
+      } else {
+        Store.scheduleCommit(App.ctx.storageScope, App.state, opts);
+      }
     },
 
     updateRunProgress(status) {
@@ -2520,18 +2834,19 @@
       return entries;
     },
 
-    nextQueued(entries) {
+    nextQueued(entries, { allowHistoricalSnapshots = false } = {}) {
       const sortedEntries = [...entries].sort(
         (a, b) => a.node.getBoundingClientRect().top - b.node.getBoundingClientRect().top
       );
       const needs = r => !r.done && !Store.pendingCheck(r);
+      const limit = App.batchLimit();
       const inBatchSet = new Set(App.batch);
 
       for (const e of sortedEntries) {
         const r = App.state.records[e.post.id];
         if (r && inBatchSet.has(r.id) && needs(r)) return { record: r, entry: e, visible: true };
       }
-      if (App.batch.length < CONFIG.BATCH_LIMIT) {
+      if (App.batch.length < limit) {
         for (const e of sortedEntries) {
           const r = App.state.records[e.post.id];
           if (r && !inBatchSet.has(r.id) && needs(r)) return { record: r, entry: e, visible: true };
@@ -2540,6 +2855,15 @@
       for (const id of App.batch) {
         const r = App.state.records[id];
         if (r && needs(r) && Store.snapshotReady(r)) return { record: r, entry: null, visible: false };
+      }
+      if (allowHistoricalSnapshots && App.batch.length < limit) {
+        // 自动消化历史积压的「待处理」就绪快照（上次满额/中断留下的）
+        const historical = Object.values(App.state.records)
+          .filter(r => r && !inBatchSet.has(r.id) && needs(r) && Store.snapshotReady(r))
+          .sort((a, b) => Store.activityTime(b) - Store.activityTime(a));
+        if (historical.length) {
+          return { record: historical[0], entry: null, visible: false, fromHistory: true };
+        }
       }
       return null;
     },
@@ -2617,16 +2941,25 @@
       const isMixedWithVideo = Boolean(post.hasVideo || (incQuoted && post.hasQuotedVideo));
       const isOwnPost = post.author.toLowerCase() === App.ctx.owner.toLowerCase();
       const wantUnlike = isLikesMode && App.autoUnlike() && !isMixedWithVideo && !isOwnPost;
-      const onPage = Boolean(Scanner.findArticle(post.id));
+      const articleNow = Scanner.findArticle(post.id);
+      const onPage = Boolean(articleNow);
 
       record.offPageDownload = !onPage && !post.fromGrid;
       record.hasVideo = Boolean(post.hasVideo);
       record.hasQuotedVideo = Boolean(post.hasQuotedVideo);
 
+      // 若原帖在视区且已经处于未点赞状态，提前跳过查关注与取赞流程，避免多余菜单操作
+      const preLike = articleNow ? Scanner.findLikeButton(articleNow) : { button: null, liked: false };
+      const alreadyUnlikedOnPage = Boolean(onPage && preLike.button && !preLike.liked);
+
       if (wantUnlike) {
-        record.follow = onPage ? await PageActions.checkFollowStatus(post.id, post.author, ctrl) : 'unknown';
-        Store.touchRecord(record);
-        App.commitState({ clearPreImport: true });
+        if (alreadyUnlikedOnPage) {
+          record.follow = record.follow || 'unknown';
+        } else {
+          record.follow = onPage ? await PageActions.checkFollowStatus(post.id, post.author, ctrl) : 'unknown';
+          Store.touchRecord(record);
+          App.commitState({ clearPreImport: true });
+        }
       } else if (!isLikesMode) {
         record.follow = 'profile';
       } else if (isOwnPost) {
@@ -2635,6 +2968,7 @@
 
       const startedDlAt = Date.now();
       let missing = 0;
+      let origCacheDirty = false;
       for (let i = 0; i < targetImages.length; i++) {
         const img = targetImages[i];
         if (Store.completedImage(record, img)) continue;
@@ -2664,6 +2998,7 @@
         if (!saveRes.skippedExisting && img.origVerified && img.bytes) {
           App.origCache[mid] = { status: 'orig', w: img.width || 0, h: img.height || 0, size: img.bytes, checkedAt: Date.now() };
           record.imageLink = img.downloadedURL || img.url;
+          origCacheDirty = true;
         }
         record.files.push({
           index: img.index,
@@ -2681,7 +3016,7 @@
         Store.touchRecord(record);
         App.commitState({ clearPreImport: true });
       }
-      Store.saveOrigCache(App.ctx.owner, App.origCache);
+      if (origCacheDirty) Store.saveOrigCache(App.ctx.owner, App.origCache);
 
       if (missing) {
         record.outcome = `已存部分图，${missing}张缺图`;
@@ -2709,21 +3044,32 @@
         return;
       }
 
+      if (alreadyUnlikedOnPage) {
+        record.outcome = '已保存（原帖已未点赞）';
+        record.done = true;
+        Store.touchRecord(record);
+        return;
+      }
+
       record.outcome = App.autoUnlike() ? '已保存（保留点赞）' : '已保存（未开自动取赞）';
       Store.touchRecord(record);
-      App.commitState({ clearPreImport: true });
 
       if (wantUnlike && record.follow === 'following') {
-        if (Date.now() - startedDlAt > 15000) {
+        if (Date.now() - startedDlAt > 15000 && Scanner.findArticle(post.id)) {
           record.follow = await PageActions.checkFollowStatus(post.id, post.author, ctrl);
         }
         if (record.follow === 'following') {
-          await PageActions.unlikePost(post, record, App.state, App.ctx.storageScope, ctrl, App.setStatus);
+          const unlikeRes = await PageActions.unlikePost(post, record, App.state, App.ctx.storageScope, ctrl, App.setStatus);
+          if (unlikeRes?.status === 'already-unliked') {
+            record.outcome = '已保存（原帖已未点赞）';
+          } else if (unlikeRes?.status === 'offscreen') {
+            record.outcome = '已保存（离屏未取赞）';
+          }
         } else {
           record.outcome = '已保存（关注状态变化，保留点赞）';
         }
       } else if (wantUnlike && record.follow === 'unknown') {
-        record.outcome = record.offPageDownload ? '已保存（离屏未查关注）' : '已保存（关注未知）';
+        record.outcome = record.offPageDownload ? '已保存（离屏保留点赞）' : '已保存（关注未知）';
       }
       record.done = true;
       Store.touchRecord(record);
@@ -2742,7 +3088,7 @@
       return false;
     },
 
-    async executeBatch({ rewind = false } = {}) {
+    async executeBatch({ rewind = false, pendingOnly = false, targetRecordId = null } = {}) {
       if (App.running) return;
       if (!App.browserMode() && !(await App.ensureDirectoryReady())) {
         App.setStatus('未选保存文件夹，请先点「选择目录」');
@@ -2759,16 +3105,18 @@
           return;
         }
 
+        Store.flushCommit();
         App.state = Store.load(App.ctx.storageScope).state;
         App.origCache = Store.loadOrigCache(App.ctx.owner);
         App.running = true;
-        App.ctrl = new RunController(App.ctx);
+        App.ctrl = new RunController(App.ctx, { allowAnyXPage: pendingOnly });
         App.historyPage = 0;
 
+        const limit = App.batchLimit();
         const previous = App.state.lastRun;
-        const resume = !rewind && previous?.mode === 'process' && ['running', 'stopped'].includes(previous.status);
+        const resume = !rewind && !pendingOnly && !targetRecordId && previous?.mode === 'process' && ['running', 'stopped'].includes(previous.status);
         App.batch = resume
-          ? [...new Set(previous.ids || [])].filter(id => App.state.records[id]).slice(0, CONFIG.BATCH_LIMIT)
+          ? [...new Set(previous.ids || [])].filter(id => App.state.records[id]).slice(0, limit)
           : [];
 
         const settleMs = App.ctx.kind === 'profile' ? CONFIG.PROFILE_SCROLL_SETTLE_MS : CONFIG.SCROLL_SETTLE_MS;
@@ -2776,18 +3124,98 @@
         let lastPostAt = Number(App.state.lastPostAt) || 0;
         let activeRecord = null;
         let deferredBatch = false;
+        let historicalDrainDone = false;
 
-        App.state.lastRun = {
-          mode: 'process',
-          startedAt: resume ? previous.startedAt : new Date().toISOString(),
-          ids: [...App.batch],
-          status: 'running',
-          message: resume ? '继续本批' : '开始',
-        };
-        App.commitState();
+        if (!targetRecordId) {
+          App.state.lastRun = {
+            mode: pendingOnly ? 'pending' : 'process',
+            startedAt: resume ? previous.startedAt : new Date().toISOString(),
+            ids: [...App.batch],
+            status: 'running',
+            message: pendingOnly ? '补下待处理' : (resume ? '继续本批' : '开始'),
+          };
+          App.commitState({ immediate: true, syncBackup: false });
+        }
         App.render();
 
         try {
+          // 照片网格启动时等待 Relay/Redux 就绪，防止把多图贴误降级为单图
+          if (!pendingOnly && !targetRecordId && App.isUsingPhotoGrid() && !XStore.hasStore()) {
+            App.setStatus('等待页面多图数据加载...');
+            await XStore.ensureReady(App.ctrl, 2000);
+          }
+
+          if (targetRecordId) {
+            const rec = App.state.records[targetRecordId];
+            if (!rec) throw new Error('未找到该记录');
+            activeRecord = rec;
+            let post = null;
+            if (!App.isUsingPhotoGrid() && Scanner.findArticle(rec.id)) {
+              const settled = await PageActions.waitForCompleteMedia(rec.id, App.includeQuoted(), App.ctrl);
+              if (settled?.id === rec.id) Store.rememberPost(rec, settled);
+            }
+            post = Store.savedPost(rec);
+            if (!post) throw Utils.postError('该贴文暂无可用图片快照，且不在当前视区；请滚动到该贴后再点处理，或点「跳过」');
+            App.setStatus(`单独处理 @${rec.author} (${rec.id})...`);
+            await App.processPost(post, rec, App.ctrl);
+            rec.postFailure = false;
+            rec.counted = true;
+            rec.lastVisit = new Date().toISOString();
+            Store.touchRecord(rec);
+            activeRecord = null;
+            App.message = `单条处理完成：@${rec.author} · ${rec.outcome}`;
+            return;
+          }
+
+          if (pendingOnly) {
+            const queue = Object.values(App.state.records)
+              .filter(r => !r.done && !Store.pendingCheck(r) && Store.snapshotReady(r))
+              .sort((a, b) => Store.activityTime(b) - Store.activityTime(a));
+            if (!queue.length) {
+              App.message = '没有可直接补下的就绪待处理记录（无快照的旧待处理可点「清理无效待处理」或回页首补查）';
+              return;
+            }
+            let doneNum = 0;
+            for (const rec of queue) {
+              App.ctrl.guard();
+              if (doneNum >= limit) break;
+              const postGap = App.postGapMs();
+              const waitMs = Math.max(0, lastPostAt + postGap - Date.now());
+              if (waitMs > 0) await App.ctrl.wait(waitMs);
+              App.ctrl.guard();
+              lastPostAt = Date.now();
+              App.state.lastPostAt = lastPostAt;
+
+              activeRecord = rec;
+              const resuming = App.priorPostFailure(rec);
+              App.setStatus(`补下待处理 ${doneNum + 1}/${Math.min(queue.length, limit)} · @${rec.author}`);
+              try {
+                let post = null;
+                if (!App.isUsingPhotoGrid() && Scanner.findArticle(rec.id)) {
+                  const settled = await PageActions.waitForCompleteMedia(rec.id, App.includeQuoted(), App.ctrl);
+                  if (settled?.id === rec.id) Store.rememberPost(rec, settled);
+                }
+                post = Store.savedPost(rec);
+                if (!post) throw Utils.postError('快照已失效');
+                await App.processPost(post, rec, App.ctrl);
+                rec.postFailure = false;
+                rec.counted = true;
+                rec.lastVisit = new Date().toISOString();
+                Store.touchRecord(rec);
+                doneNum++;
+              } catch (e) {
+                App.ctrl.guard();
+                if (!App.recordFailure(rec, e, resuming)) throw e;
+                doneNum++;
+              }
+              activeRecord = null;
+              App.commitState({ clearPreImport: true });
+              App.scheduleRender();
+            }
+            App.message = `补下待处理完成：本次处理 ${doneNum} 条`;
+            return;
+          }
+
           if (rewind) {
             App.setStatus('回到页首补查...');
             window.scrollTo({ top: 0, behavior: 'instant' });
@@ -2801,13 +3229,13 @@
             scrollTracker.observe(entries);
 
             const needsWork = r => !r.done && !Store.pendingCheck(r);
-            if (App.batch.length >= CONFIG.BATCH_LIMIT && !App.batch.some(id => needsWork(App.state.records[id]))) {
-              App.message = `本批 ${CONFIG.BATCH_LIMIT} 贴完成`;
+            if (App.batch.length >= limit && !App.batch.some(id => needsWork(App.state.records[id]))) {
+              App.message = `本批 ${limit} 贴完成`;
               break;
             }
 
-            const next = App.nextQueued(entries);
-            if (!next && App.batch.length >= CONFIG.BATCH_LIMIT) {
+            let next = App.nextQueued(entries, { allowHistoricalSnapshots: false });
+            if (!next && App.batch.length >= limit) {
               deferredBatch = true;
               App.state.lastRun.deferredIds = App.batch.filter(id => needsWork(App.state.records[id]));
               App.message = `本批已满额（${App.state.lastRun.deferredIds.length} 条离屏待补查）`;
@@ -2815,13 +3243,20 @@
             }
 
             if (!next) {
-              App.setStatus(`自动滚动查找中 · 本批 ${App.batch.length}/${CONFIG.BATCH_LIMIT} 贴`);
+              App.setStatus(`自动滚动查找中 · 本批 ${App.batch.length}/${limit} 贴`);
               const { stopReason } = await scrollTracker.advance(App.ctrl, App.setStatus);
               if (stopReason) {
-                App.message = stopReason;
-                break;
+                // 到达列表底部后，自动把历史积压且快照就绪的「待处理」顺带补下，避免一直挂着不处理
+                const histNext = !historicalDrainDone ? App.nextQueued([], { allowHistoricalSnapshots: true }) : null;
+                if (histNext) {
+                  next = histNext;
+                } else {
+                  App.message = stopReason;
+                  break;
+                }
+              } else {
+                continue;
               }
-              continue;
             }
 
             scrollTracker.stallRounds = 0;
@@ -2838,10 +3273,9 @@
             activeRecord = record;
             const resuming = App.priorPostFailure(record);
             if (!App.batch.includes(record.id)) App.batch.push(record.id);
-            App.message = `处理 ${App.batch.length}/${CONFIG.BATCH_LIMIT} · @${record.author}`;
+            App.message = `处理 ${App.batch.length}/${limit} · @${record.author}${next.fromHistory ? ' [补待处理]' : ''}`;
             App.updateRunProgress('running');
-            App.commitState();
-            App.render();
+            App.renderStatus();
 
             try {
               let post = null;
@@ -2866,7 +3300,7 @@
 
             activeRecord = null;
             App.commitState({ clearPreImport: true });
-            App.render();
+            App.scheduleRender();
           }
         } catch (e) {
           App.message =
@@ -2874,19 +3308,74 @@
               ? activeRecord.outcome
               : e.message;
         } finally {
-          const allDone =
-            App.batch.length === CONFIG.BATCH_LIMIT &&
-            App.batch.every(id => {
-              const r = App.state.records[id];
-              return r?.done || Store.pendingCheck(r);
-            });
-          App.updateRunProgress(allDone ? 'completed' : deferredBatch ? 'completed-with-pending' : 'stopped');
+          if (!targetRecordId && !pendingOnly) {
+            const allDone =
+              App.batch.length >= limit &&
+              App.batch.every(id => {
+                const r = App.state.records[id];
+                return r?.done || Store.pendingCheck(r);
+              });
+            App.updateRunProgress(allDone ? 'completed' : deferredBatch ? 'completed-with-pending' : 'stopped');
+          }
           App.running = false;
           App.ctrl = null;
-          App.commitState();
+          App.commitState({ immediate: true, syncBackup: true });
           App.render();
         }
       });
+    },
+
+    cleanStalePending() {
+      if (App.running || !App.state) return;
+      const stale = Object.values(App.state.records).filter(r => {
+        if (r.done || Store.pendingCheck(r) || (r.files && r.files.length > 0)) return false;
+        const p = Store.savedPost(r);
+        // 无快照，或快照明确无图（如逛主页时扫到的纯文字帖）
+        return !p || ((p.images?.length || 0) === 0 && (p.quotedImages?.length || 0) === 0 && !p.hasOwnSensitiveOverlay && !p.hasQuotedSensitiveOverlay);
+      });
+      if (!stale.length) {
+        App.setStatus('没有可清理的无图/无快照僵尸待处理记录（有图待处理请点「补下待处理」）');
+        return;
+      }
+      const ok = window.confirm(
+        `发现 ${stale.length} 条无图或无图片快照的旧「待处理」记录（多为早期或路过主页时扫到的纯文字/已失效帖）。\n\n将它们标记为「跳过：无图/过期清理」以清零无效待处理，是否继续？（不删任何已下文件）`
+      );
+      if (!ok) return;
+      for (const r of stale) {
+        r.done = true;
+        r.counted = true;
+        r.skippedMedia = 'stale-clean';
+        r.outcome = '跳过：无图/过期清理';
+        Store.touchRecord(r);
+      }
+      App.commitState({ immediate: true, syncBackup: true });
+      App.message = `已清理 ${stale.length} 条无效待处理记录`;
+      App.render();
+    },
+
+    cleanupStorage() {
+      if (App.running || !App.ctx || !App.state) return;
+      const passive = Store.scanPassiveProfileCaches(App.ctx.owner);
+      let compacted = 0;
+      for (const rec of Object.values(App.state.records)) {
+        if (Store.compactRecord(rec)) compacted++;
+      }
+      if (!passive.profiles && !compacted) {
+        App.setStatus('存储已很精简：无空白路过主页缓存，也无可压缩快照');
+        return;
+      }
+      const mb = (passive.approxBytes / (1024 * 1024)).toFixed(2);
+      const ok = window.confirm(
+        `存储体检结果：\n` +
+        `• 纯路过空白主页缓存：${passive.profiles} 个主页（${passive.keys.length} 个键，约 ${mb} MB，均 0 已完成、0 已存图）\n` +
+        `• 当前库可瘦身快照：${compacted} 条已完成记录的冗余临时快照\n\n` +
+        `确认清理以显著降低 CPU 与内存占用吗？（所有已下载记录与原图信息 100% 保留）`
+      );
+      if (!ok) return;
+      const deleted = Store.deleteStorageKeys(passive.keys);
+      App.commitState({ immediate: true, syncBackup: true });
+      App.message = `存储瘦身完成：清理 ${passive.profiles} 个空白主页（${deleted} 键，约 ${mb} MB），压缩 ${compacted} 条快照`;
+      App.render();
     },
 
     async upgradeLowResInDirectory() {
@@ -3188,7 +3677,7 @@
           App.message = `${e.message}（已升级 ${stats.upgraded} · 跳过 ${skippedTotal} · 核查 ${stats.checked}/${stats.total}，下次自动续跑）`;
         } finally {
           Store.saveOrigCache(App.ctx.owner, App.origCache);
-          App.commitState();
+          App.commitState({ immediate: true, syncBackup: true });
           App.running = false;
           App.ctrl = null;
           App.render();
@@ -3209,9 +3698,11 @@
           return;
         }
 
+        Store.flushCommit();
         App.state = Store.load(App.ctx.storageScope).state;
         App.running = true;
         App.ctrl = new RunController(App.ctx);
+        const limit = App.batchLimit();
         const scrollTracker = new ScrollTracker(CONFIG.SCROLL_SETTLE_MS);
         const checkedIds = new Set();
         const authorCache = new Map();
@@ -3222,7 +3713,7 @@
         App.render();
 
         try {
-          while (checkedCount < CONFIG.BATCH_LIMIT) {
+          while (checkedCount < limit) {
             App.ctrl.guard();
             const entries = App.scanVisible();
             scrollTracker.observe(entries);
@@ -3241,7 +3732,7 @@
               if (!rec.files?.length || rec.missing || rec.hasVideo || post.hasVideo) return false;
               if (incQuoted && (rec.hasQuotedVideo || post.hasQuotedVideo)) return false;
               if (['mixed', 'mixed-saved', 'video', 'quoted-video'].includes(rec.skippedMedia)) return false;
-              if (/取消点赞/.test(rec.outcome || '')) return false;
+              if (/取消点赞|已未点赞/.test(rec.outcome || '')) return false;
               if (!post.liked) return false;
               if (rec.follow === 'not-following' && rec.lastFollowRecheckAt) {
                 const age = now - (Date.parse(rec.lastFollowRecheckAt) || 0);
@@ -3273,12 +3764,12 @@
             if (!latestFollow) {
               const gap = Math.max(0, lastAuthorCheckAt + CONFIG.FOLLOW_RECHECK_AUTHOR_GAP_MS - Date.now());
               if (gap > 0) await App.ctrl.wait(gap);
-              App.setStatus(`复检关注 ${checkedCount}/${CONFIG.BATCH_LIMIT} · @${rec.author}`);
+              App.setStatus(`复检关注 ${checkedCount}/${limit} · @${rec.author}`);
               latestFollow = await PageActions.checkFollowStatus(post.id, rec.author, App.ctrl);
               lastAuthorCheckAt = Date.now();
               authorCache.set(authorKey, latestFollow);
             } else {
-              App.setStatus(`复检 ${checkedCount}/${CONFIG.BATCH_LIMIT} · @${rec.author}（同作者复用）`);
+              App.setStatus(`复检 ${checkedCount}/${limit} · @${rec.author}（同作者复用）`);
             }
 
             rec.follow = latestFollow;
@@ -3295,14 +3786,19 @@
             }
 
             if (latestFollow === 'following') {
-              await PageActions.unlikePost(post, rec, App.state, App.ctx.storageScope, App.ctrl, App.setStatus, '复检已取消点赞');
-              unlikedCount++;
+              const res = await PageActions.unlikePost(post, rec, App.state, App.ctx.storageScope, App.ctrl, App.setStatus, '复检已取消点赞');
+              if (res?.status === 'unliked') {
+                unlikedCount++;
+              } else if (res?.status === 'already-unliked') {
+                rec.outcome = '已保存（原帖已未点赞）';
+                Store.touchRecord(rec);
+              }
             }
             App.commitState({ clearPreImport: true });
-            App.render();
+            App.scheduleRender();
           }
 
-          if (checkedCount >= CONFIG.BATCH_LIMIT) {
+          if (checkedCount >= limit) {
             App.message = `本轮复检完成：核查 ${checkedCount} 贴，新取消点赞 ${unlikedCount} 贴`;
           }
         } catch (e) {
@@ -3310,7 +3806,7 @@
         } finally {
           App.running = false;
           App.ctrl = null;
-          App.commitState();
+          App.commitState({ immediate: true, syncBackup: true });
           App.render();
         }
       });
@@ -3338,6 +3834,10 @@
 
         try {
           App.ctrl.guard();
+          if (App.isUsingPhotoGrid() && !XStore.hasStore()) {
+            App.setStatus('等待页面多图数据加载...');
+            await XStore.ensureReady(App.ctrl, 2000);
+          }
           const entries = App.scanVisible();
           const incQuoted = App.includeQuoted();
           const getImgs = post => (incQuoted ? [...post.images, ...(post.quotedImages || [])] : post.images);
@@ -3391,7 +3891,7 @@
         } finally {
           App.running = false;
           App.ctrl = null;
-          App.commitState();
+          App.commitState({ immediate: true, syncBackup: true });
           App.render();
         }
       });
@@ -3406,7 +3906,8 @@
           const perm = await App.savedDirHandle.requestPermission({ mode: 'readwrite' });
           if (perm === 'granted') {
             App.directory = App.savedDirHandle;
-            App.setStatus(`已恢复目录授权：${App.directory.name}`);
+            App.message = `已恢复目录授权：${App.directory.name}`;
+            App.render();
             return;
           }
         } catch {}
@@ -3414,7 +3915,8 @@
       App.directory = await window.showDirectoryPicker({ mode: 'readwrite', id: 'x-liked-images' });
       App.savedDirHandle = App.directory;
       await DirVault.save(App.ctx.owner.toLowerCase(), App.directory);
-      App.setStatus(`保存目录：${App.directory.name}`);
+      App.message = `保存目录：${App.directory.name}`;
+      App.render();
     },
 
     async initSavedDirectory(owner) {
@@ -3447,52 +3949,76 @@
           count++;
         }
       }
-      App.commitState({ clearPreImport: true });
-      App.setStatus(
-        count
-          ? `已将 ${count} 条旧混合贴重新入队；请点「从页首补查」或「开始/继续」滚动到对应贴文补下`
-          : '没有历史被跳过的图文混合贴'
-      );
+      App.commitState({ clearPreImport: true, immediate: true });
+      App.message = count
+        ? `已将 ${count} 条旧混合贴重新入队；可直接点「补下待处理」或「开始/继续」`
+        : '没有历史被跳过的图文混合贴';
+      App.render();
     },
 
     render() {
       if (!App.root || !App.state || !App.ctx) return;
+      App._lastFullRenderAt = Date.now();
       const r = App.root;
+      const card = r.querySelector('details.card');
+
+      r.querySelector('#panelTitle').textContent = App.ctx.title;
+      r.querySelector('#ownerTag').textContent = App.ctx.subtitle;
+      App.renderStatus();
+
+      // 面板折叠时跳过统计与表格重绘，避免闲置/逛主页时无谓消耗 CPU
+      if (card && !card.open) return;
+
       const records = Object.values(App.state.records);
-      const finished = records.filter(x => x.done).length;
-      const pending = records.filter(x => !x.done && !Store.pendingCheck(x)).length;
-      const needCheck = records.filter(Store.pendingCheck).length;
-      const totalFiles = records.reduce((n, x) => n + (x.files?.length || 0), 0);
+      let finished = 0;
+      let pending = 0;
+      let pendingReady = 0;
+      let needCheck = 0;
+      let totalFiles = 0;
+      const uniqueMids = new Set();
+      for (const x of records) {
+        if (x.done) finished++;
+        else if (Store.pendingCheck(x)) needCheck++;
+        else {
+          pending++;
+          if (Store.snapshotReady(x)) pendingReady++;
+        }
+        if (x.files?.length) {
+          totalFiles += x.files.length;
+          for (const f of x.files) if (f.file) uniqueMids.add(f.file);
+        }
+      }
+
+      const limit = App.batchLimit();
       const displayBatch = App.batch.length ? App.batch : (App.state.lastRun?.ids || []);
       const last = App.state.lastRun;
       const isLikes = App.ctx.kind === 'likes';
 
-      r.querySelector('#panelTitle').textContent = App.ctx.title;
-      r.querySelector('#ownerTag').textContent = App.ctx.subtitle;
-      r.querySelector('#badge').textContent = App.running
-        ? (document.hidden ? '后台运行' : '运行中')
-        : '就绪';
-      r.querySelector('#badge').dataset.state = App.running ? 'run' : 'idle';
-
       const statsParts = [
-        `本批 ${displayBatch.length}/${CONFIG.BATCH_LIMIT} 贴`,
+        `本批 ${displayBatch.length}/${limit} 贴`,
         `完成 ${finished}/${records.length}`,
-        `图 ${totalFiles}`,
-        `待处理 ${pending}`,
+        `图 ${uniqueMids.size || totalFiles}`,
+        `待处理 ${pending}${pendingReady ? `(就绪${pendingReady})` : ''}`,
       ];
       if (needCheck) statsParts.push(`待核实 ${needCheck}`);
       if (isLikes && App.state.archive) statsParts.push(`参考总数 ${App.state.archive.count}`);
-      r.querySelector('#stats').textContent = statsParts.join(' · ');
+      const statsEl = r.querySelector('#stats');
+      statsEl.textContent = statsParts.join(' · ');
+      statsEl.title = `每批上限 ${limit} 贴（可在更多选项调整） · 总存图引用 ${totalFiles} 张 / 去重 ${uniqueMids.size} 张`;
 
       const hintEl = r.querySelector('#modeHint');
-      const tilesCount = Scanner.scopedMediaTiles().length;
-      const articlesCount = Scanner.scopedArticles().length;
-      if (App.ctx.kind === 'profile' && (App.ctx.subMode === 'video-feed' || (App.ctx.subMode === 'media-auto' && tilesCount === 0 && articlesCount > 0))) {
-        hintEl.hidden = false;
-        hintEl.textContent = '提示：当前在「视频」子页；如需下载照片与图视频混合贴，请切到「照片」标签。';
-      } else if (App.isUsingPhotoGrid() && tilesCount > 0 && !XStore.hasStore()) {
-        hintEl.hidden = false;
-        hintEl.textContent = '提示：未能读取多图列表，网格模式可能仅下载每贴第 1 张，建议改在「帖子」页下载。';
+      if (App.ctx.kind === 'profile') {
+        const tilesCount = Scanner.scopedMediaTiles().length;
+        const articlesCount = Scanner.scopedArticles().length;
+        if (App.ctx.subMode === 'video-feed' || (App.ctx.subMode === 'media-auto' && tilesCount === 0 && articlesCount > 0)) {
+          hintEl.hidden = false;
+          hintEl.textContent = '提示：当前在「视频」子页；如需下载照片与图视频混合贴，请切到「照片」标签。';
+        } else if (App.isUsingPhotoGrid() && tilesCount > 0 && !XStore.hasStore()) {
+          hintEl.hidden = false;
+          hintEl.textContent = '提示：多图数据尚在初始化，点击「开始/继续」时会自动等待就绪；若仍无效建议改在「帖子」页下载。';
+        } else {
+          hintEl.hidden = true;
+        }
       } else {
         hintEl.hidden = true;
       }
@@ -3513,7 +4039,6 @@
         ? '下一批'
         : '开始/继续';
       r.querySelector('#pauseBtn').disabled = !App.running;
-      r.querySelector('#status').textContent = App.message;
 
       const cssW = LayoutManager.computeCssWidth(App.layoutPrefs.targetPx);
       r.querySelector('#wfHint').textContent = App.layoutPrefs.enabled
@@ -3532,6 +4057,7 @@
       r.querySelectorAll('[data-profile-only]').forEach(el => { el.hidden = isLikes; });
       r.querySelectorAll('[data-run]').forEach(el => { el.disabled = App.running; });
       r.querySelector('#gap').disabled = App.running;
+      r.querySelector('#batchLimit').disabled = App.running;
       r.querySelector('#autoUnlike').disabled = App.running;
       r.querySelector('#browserMode').disabled = App.running;
       r.querySelector('#includeQuoted').disabled = App.running;
@@ -3547,12 +4073,14 @@
       r.querySelector('#prevPage').disabled = App.historyPage === 0;
       r.querySelector('#nextPage').disabled = (App.historyPage + 1) * CONFIG.PAGE_ROWS >= filtered.length;
 
+      const incQuoted = App.includeQuoted();
       const tbody = r.querySelector('tbody');
-      tbody.replaceChildren();
+      const frag = document.createDocumentFragment();
       for (const rec of slice) {
         const tr = document.createElement('tr');
 
         const tdPost = document.createElement('td');
+        tdPost.className = 'col-post';
         const aPost = document.createElement('a');
         aPost.href = rec.url;
         aPost.target = '_blank';
@@ -3563,13 +4091,21 @@
         tr.append(tdPost);
 
         const tdFiles = document.createElement('td');
+        tdFiles.className = 'col-files';
+        const savedCnt = rec.files?.length || 0;
+        const expectedCnt = Store.expectedImageCount(rec, incQuoted);
         const lastFile = rec.files?.at(-1);
         const dim = lastFile?.width && lastFile?.height ? `${lastFile.width}×${lastFile.height}` : '';
-        tdFiles.textContent = `${rec.files?.length || 0}`;
-        tdFiles.title = dim;
-        if (MediaURL.parse(rec.imageLink)) {
+        tdFiles.textContent = (!rec.done || rec.missing) && expectedCnt > savedCnt
+          ? `${savedCnt}/${expectedCnt}`
+          : `${savedCnt}`;
+        tdFiles.title = [dim, expectedCnt > savedCnt ? `已存 ${savedCnt} / 预计 ${expectedCnt} 张` : ''].filter(Boolean).join(' · ');
+        const previewUrl = MediaURL.parse(rec.imageLink)
+          ? rec.imageLink
+          : (rec.mediaSnapshot?.images?.[0]?.url || rec.mediaSnapshot?.quotedImages?.[0]?.url || '');
+        if (MediaURL.parse(previewUrl)) {
           const aImg = document.createElement('a');
-          aImg.href = MediaURL.originalPreferred(rec.imageLink) || rec.imageLink;
+          aImg.href = MediaURL.originalPreferred(previewUrl) || previewUrl;
           aImg.target = '_blank';
           aImg.rel = 'noopener noreferrer';
           aImg.className = 'mini-link';
@@ -3579,11 +4115,13 @@
         tr.append(tdFiles);
 
         const tdFollow = document.createElement('td');
+        tdFollow.className = 'col-follow';
         const followMap = { following: '已关', 'not-following': '未关', unknown: '未知', profile: '主页', self: '本人' };
         tdFollow.textContent = followMap[rec.follow] || '-';
         tr.append(tdFollow);
 
         const tdOutcome = document.createElement('td');
+        tdOutcome.className = 'col-outcome';
         const outcomeText = rec.outcome === '待处理' ? Store.queueLabel(rec) : rec.outcome;
         const span = document.createElement('span');
         span.textContent = outcomeText;
@@ -3598,35 +4136,41 @@
           tdOutcome.append(' ', btn);
         };
 
+        if (!rec.done && !Store.pendingCheck(rec) && Store.snapshotReady(rec)) {
+          addAction('处理', () => {
+            App.executeBatch({ targetRecordId: rec.id });
+          });
+        }
         if (rec.missing) {
           addAction('重查', () => {
             rec.done = false; rec.missing = false; rec.unavailableImages = []; rec.outcome = '待重查';
-            Store.touchRecord(rec); App.commitState({ clearPreImport: true }); App.render();
+            Store.touchRecord(rec); App.commitState({ clearPreImport: true, immediate: true }); App.render();
           });
         }
-        if (rec.lastError && !rec.done && !Store.pendingCheck(rec)) {
+        if (!rec.done && !Store.pendingCheck(rec)) {
           addAction('跳过', () => {
             rec.done = true; rec.counted = true; rec.skippedMedia = 'manual';
             rec.lastVisit = new Date().toISOString(); rec.outcome = '手动跳过';
-            Store.touchRecord(rec); App.commitState({ clearPreImport: true }); App.render();
+            Store.touchRecord(rec); App.commitState({ clearPreImport: true, immediate: true }); App.render();
           });
         }
-        if (['repeated-failure', 'unavailable', 'manual', 'mixed'].includes(rec.skippedMedia)) {
+        if (['repeated-failure', 'unavailable', 'manual', 'mixed', 'stale-clean'].includes(rec.skippedMedia)) {
           addAction('重试', () => {
             rec.done = false; rec.resumeFailures = 0; rec.postFailure = false;
             rec.skippedMedia = ''; rec.lastError = ''; rec.outcome = '待重试';
-            Store.touchRecord(rec); App.commitState({ clearPreImport: true }); App.render();
+            Store.touchRecord(rec); App.commitState({ clearPreImport: true, immediate: true }); App.render();
           });
         }
         if (Store.pendingCheck(rec)) {
           addAction('已核实', () => {
             rec.done = true; rec.outcome = '已手动核实';
-            Store.touchRecord(rec); App.commitState({ clearPreImport: true }); App.render();
+            Store.touchRecord(rec); App.commitState({ clearPreImport: true, immediate: true }); App.render();
           });
         }
         tr.append(tdOutcome);
-        tbody.append(tr);
+        frag.append(tr);
       }
+      tbody.replaceChildren(frag);
     },
 
     mount(ctx) {
@@ -3655,12 +4199,12 @@
       const root = host.attachShadow({ mode: 'open' });
       root.innerHTML = `
         <style>
-          :host { position: fixed; right: 14px; bottom: 14px; z-index: 2147483640; width: min(560px, 94vw); font: 12.5px/1.45 system-ui, -apple-system, sans-serif; color: #161d26; }
+          :host { position: fixed; right: 14px; bottom: 14px; z-index: 2147483640; width: min(580px, 94vw); font: 12.5px/1.45 system-ui, -apple-system, sans-serif; color: #161d26; }
           .card { background: #fff; border: 1px solid #cbd5e1; border-radius: 10px; box-shadow: 0 8px 28px rgba(15,23,42,.18); overflow: hidden; }
           summary { list-style: none; display: flex; align-items: center; gap: 8px; padding: 9px 12px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; cursor: pointer; font-weight: 600; user-select: none; }
           summary::-webkit-details-marker { display: none; }
           .body { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
-          .badge { font-size: 11px; padding: 1px 7px; border-radius: 99px; background: #e2e8f0; color: #334155; font-weight: 500; margin-left: auto; }
+          .badge { font-size: 11px; padding: 1px 7px; border-radius: 99px; background: #e2e8f0; color: #334155; font-weight: 500; margin-left: auto; white-space: nowrap; }
           .badge[data-state="run"] { background: #dcfce7; color: #166534; }
           .muted { color: #64748b; font-size: 12px; }
           .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -3671,7 +4215,7 @@
           button.primary { background: #0f172a; color: #fff; border-color: #0f172a; }
           button.primary:hover:not(:disabled) { background: #1e293b; }
           button.warn { color: #b91c1c; border-color: #fecaca; }
-          input[type=number] { width: 54px; padding: 3px 6px; }
+          input[type=number] { width: 58px; padding: 3px 6px; }
           input[type=search], input[type=url] { flex: 1; min-width: 120px; padding: 4px 8px; }
           #status { padding: 5px 8px; border-radius: 6px; background: #fffbeb; color: #92400e; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
           #modeHint { padding: 5px 8px; border-radius: 6px; background: #eff6ff; color: #1e40af; font-size: 12px; }
@@ -3679,14 +4223,18 @@
           details.more > summary { padding: 2px 0; background: none; border: 0; font-weight: 500; font-size: 12px; color: #475569; }
           details.more .grp { margin-top: 7px; padding-top: 6px; border-top: 1px dashed #e2e8f0; display: flex; flex-direction: column; gap: 5px; }
           details.more .grp:first-of-type { margin-top: 5px; padding-top: 4px; border-top: 0; }
-          .table-wrap { max-height: 210px; overflow: auto; border: 1px solid #e2e8f0; border-radius: 6px; }
-          table { width: 100%; border-collapse: collapse; font-size: 12px; }
+          .table-wrap { max-height: 220px; overflow: auto; border: 1px solid #e2e8f0; border-radius: 6px; }
+          table { width: 100%; border-collapse: collapse; font-size: 12px; table-layout: fixed; }
           th, td { padding: 5px 7px; text-align: left; border-bottom: 1px solid #f1f5f9; vertical-align: middle; }
-          th { position: sticky; top: 0; background: #f8fafc; font-weight: 600; color: #475569; }
+          th { position: sticky; top: 0; background: #f8fafc; font-weight: 600; color: #475569; white-space: nowrap; z-index: 1; }
+          th.col-post, td.col-post { width: 118px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+          th.col-files, td.col-files { width: 74px; white-space: nowrap; }
+          th.col-follow, td.col-follow { width: 58px; white-space: nowrap; }
+          td.col-outcome { word-break: break-word; }
           a { color: #1d4ed8; text-decoration: none; }
           a:hover { text-decoration: underline; }
-          .mini-link { font-size: 11px; color: #0369a1; }
-          .mini-btn { font-size: 11px; padding: 1px 6px; }
+          .mini-link { font-size: 11px; color: #0369a1; white-space: nowrap; }
+          .mini-btn { font-size: 11px; padding: 1px 6px; white-space: nowrap; }
           label.chk { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer; }
         </style>
         <details class="card" ${defaultOpen ? 'open' : ''}>
@@ -3696,7 +4244,7 @@
             <span id="badge" class="badge" data-state="idle">就绪</span>
           </summary>
           <div class="body">
-            <div id="stats" class="muted" title="每批最多处理 100 条贴文后自动暂停以防限流"></div>
+            <div id="stats" class="muted"></div>
             <div id="modeHint" hidden></div>
             <div class="row">
               <button data-run id="dirBtn">选择目录</button>
@@ -3720,6 +4268,7 @@
                   </label>
                   <input id="wfWidth" type="number" min="${CONFIG.WATERFALL_MIN_PX}" max="${CONFIG.WATERFALL_MAX_PX}" step="50" value="${App.layoutPrefs.targetPx}">
                   <span class="muted">px <span id="wfHint"></span></span>
+                  <label class="muted" style="margin-left:auto" title="每批最多处理的贴文数（10~500）">每批 <input id="batchLimit" type="number" min="${CONFIG.BATCH_LIMIT_MIN}" max="${CONFIG.BATCH_LIMIT_MAX}" step="10" value="${App.state.prefs.batchLimit || CONFIG.BATCH_LIMIT}">贴</label>
                 </div>
               </div>
               <div class="grp">
@@ -3728,9 +4277,13 @@
                   <label class="chk" title="同时从历史记录补下目录中不存在的图片（含已取赞贴；运行前会弹窗确认）"><input id="includeMissingUpgrade" type="checkbox" ${App.state.prefs.includeMissingUpgrade ? 'checked' : ''}>含历史记录缺失图</label>
                 </div>
                 <div class="row">
-                  <button data-run id="recheckFollowBtn" data-likes-only title="重新检查之前已存图的贴文，若作者现已关注则安全取消点赞">复检关注并取赞</button>
-                  <button data-run id="requeueMixedBtn" data-likes-only title="把旧版跳过的图文混合贴重新加入待处理队列">补下旧混合贴</button>
+                  <button data-run id="pendingBtn" title="直接补下历史积压且已拿到图片地址的「待处理」贴文（不盲目取赞）">补下待处理</button>
+                  <button data-run id="cleanPendingBtn" title="清理无图或无图片快照的旧僵尸「待处理」记录">清理无效待处理</button>
                   <button data-run id="rewindBtn" title="回到页首重新扫描并开启新一批">从页首补查</button>
+                </div>
+                <div class="row" data-likes-only>
+                  <button data-run id="recheckFollowBtn" title="重新检查之前已存图的贴文，若作者现已关注则安全取消点赞">复检关注并取赞</button>
+                  <button data-run id="requeueMixedBtn" title="把旧版跳过的图文混合贴重新加入待处理队列">补下旧混合贴</button>
                 </div>
               </div>
               <div class="grp">
@@ -3749,7 +4302,8 @@
                   <button data-run id="importBtn">导入备份(JSON)</button>
                   <button data-run id="undoImportBtn" class="warn" hidden>撤销上次导入</button>
                   <button id="csvBtn">导出表格(CSV)</button>
-                  <button id="offlineBtn" data-likes-only title="仅用于显示X官方导出总数做进度参考，不会自动下载">导入 likes.js（仅参考总数）</button>
+                  <button id="offlineBtn" data-likes-only title="仅用于显示X官方导出总数做进度参考，不会自动下载">导入 likes.js</button>
+                  <button data-run id="cleanupStorageBtn" title="清理纯路过未下载的空白主页缓存，并压缩已完成记录冗余快照，显著降低CPU占用">存储瘦身</button>
                 </div>
                 <div id="dbMeta" class="muted"></div>
               </div>
@@ -3770,7 +4324,7 @@
             </div>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>贴文</th><th>图</th><th>来源/关注</th><th>状态</th></tr></thead>
+                <thead><tr><th class="col-post">贴文</th><th class="col-files">图</th><th class="col-follow">关注</th><th>状态</th></tr></thead>
                 <tbody></tbody>
               </table>
             </div>
@@ -3781,6 +4335,11 @@
       document.body.append(host);
       App.host = host;
       App.root = root;
+
+      const card = root.querySelector('details.card');
+      card.addEventListener('toggle', () => {
+        if (card.open) App.render();
+      });
 
       const updateWaterfall = () => {
         App.layoutPrefs = {
@@ -3797,10 +4356,21 @@
       root.querySelector('#wfEnable').onchange = updateWaterfall;
       root.querySelector('#wfWidth').onchange = updateWaterfall;
 
+      root.querySelector('#batchLimit').onchange = () => {
+        const val = App.batchLimit();
+        root.querySelector('#batchLimit').value = String(val);
+        App.state.prefs.batchLimit = val;
+        App.commitState();
+        App.render();
+      };
+
       root.querySelector('#dirBtn').onclick = () => App.chooseDirectory().catch(e => App.setStatus(e.message));
       root.querySelector('#testBtn').onclick = () => App.testSingle();
       root.querySelector('#processBtn').onclick = () => App.executeBatch();
       root.querySelector('#rewindBtn').onclick = () => App.executeBatch({ rewind: true });
+      root.querySelector('#pendingBtn').onclick = () => App.executeBatch({ pendingOnly: true });
+      root.querySelector('#cleanPendingBtn').onclick = () => App.cleanStalePending();
+      root.querySelector('#cleanupStorageBtn').onclick = () => App.cleanupStorage();
       root.querySelector('#upgradeBtn').onclick = () => App.upgradeLowResInDirectory();
       root.querySelector('#recheckFollowBtn').onclick = () => App.recheckFollowAndUnlike();
       root.querySelector('#requeueMixedBtn').onclick = () => App.requeueSkippedMixed();
@@ -3813,6 +4383,7 @@
       root.querySelector('#includeQuoted').onchange = e => {
         App.state.prefs.includeQuoted = e.target.checked;
         App.commitState();
+        App.render();
       };
       root.querySelector('#includeReposts').onchange = e => {
         App.state.prefs.includeReposts = e.target.checked;
@@ -3826,7 +4397,12 @@
       root.querySelector('#csvBtn').onclick = () => Store.exportFile(App.ctx, App.state, 'csv');
       root.querySelector('#jsonBtn').onclick = () => Store.exportFile(App.ctx, App.state, 'json');
       root.querySelector('#historyView').onchange = e => { App.historyView = e.target.value; App.historyPage = 0; App.render(); };
-      root.querySelector('#historySearch').oninput = e => { App.historySearch = e.target.value; App.historyPage = 0; App.render(); };
+      root.querySelector('#historySearch').oninput = e => {
+        App.historySearch = e.target.value;
+        App.historyPage = 0;
+        clearTimeout(App._searchTimer);
+        App._searchTimer = setTimeout(() => App.render(), 150);
+      };
       root.querySelector('#prevPage').onclick = () => { App.historyPage--; App.render(); };
       root.querySelector('#nextPage').onclick = () => { App.historyPage++; App.render(); };
 
@@ -3839,7 +4415,8 @@
         if (!ok) return;
         try {
           App.state = Store.rollbackLastImport(App.ctx.storageScope);
-          App.setStatus('已撤销上次导入并恢复到导入前状态');
+          App.message = '已撤销上次导入并恢复到导入前状态';
+          App.render();
         } catch (e) {
           App.setStatus(e.message);
         }
@@ -3858,8 +4435,9 @@
               count: Store.parseLikesArchiveCount(await file.text()),
               at: new Date().toISOString(),
             };
-            App.commitState();
-            App.setStatus(`已载入参考总数 ${file.name}：${App.state.archive.count} 条`);
+            App.commitState({ immediate: true });
+            App.message = `已载入参考总数 ${file.name}：${App.state.archive.count} 条`;
+            App.render();
           } catch (e) {
             App.setStatus(e.message);
           }
@@ -3877,8 +4455,9 @@
             if (!file) return;
             const { nextState, added, merged } = Store.mergeImportedProgress(App.ctx, await file.text());
             App.state = nextState;
-            App.commitState();
-            App.setStatus(`导入成功：新增 ${added} 条，合并 ${merged} 条（新任务开始前可点“撤销上次导入”）`);
+            App.commitState({ immediate: true, syncBackup: true });
+            App.message = `导入成功：新增 ${added} 条，合并 ${merged} 条（新任务开始前可点“撤销上次导入”）`;
+            App.render();
           } catch (e) {
             App.setStatus(e.message);
           }
@@ -3887,12 +4466,16 @@
       };
 
       App.initSavedDirectory(ctx.owner);
-      App.scanVisible();
+      // 不在挂载时被动扫描写盘，避免日常逛主页产生空白垃圾库与大量“待处理”记录
       App.render();
     },
 
     unmount() {
       if (!App.host) return;
+      Store.flushCommit();
+      if (App._renderRaf) { cancelAnimationFrame(App._renderRaf); App._renderRaf = 0; }
+      if (App._renderTimer) { clearTimeout(App._renderTimer); App._renderTimer = null; }
+      if (App._searchTimer) { clearTimeout(App._searchTimer); App._searchTimer = null; }
       App.host.remove();
       App.host = null;
       App.root = null;
@@ -3901,19 +4484,29 @@
   };
 
   // =========================================================================
-  // 12. 全站瀑布流样式注入与 SPA 路由监听
+  // 12. 全站瀑布流样式注入与低开销 SPA 路由监听
   // =========================================================================
   LayoutManager.apply();
 
-  document.addEventListener('visibilitychange', () => { if (App.root) App.render(); });
+  document.addEventListener('visibilitychange', () => {
+    if (App.root) App.renderStatus();
+  });
   window.addEventListener('pagehide', () => {
     if (App.state && App.ctx) {
       if (App.running) App.updateRunProgress('running');
-      Store.commit(App.ctx.storageScope, App.state);
+      Store.commit(App.ctx.storageScope, App.state, { syncBackup: true });
+    } else {
+      Store.flushCommit();
     }
   });
 
-  setInterval(() => {
+  let lastCheckedHref = '';
+  const syncRoute = ({ force = false } = {}) => {
+    const href = location.href;
+    if (!force && href === lastCheckedHref && (App.host || !/^\/([^/]+(?:\/media|\/likes)?|i\/history\/likes)\/?$/i.test(location.pathname))) {
+      return;
+    }
+    lastCheckedHref = href;
     const nextCtx = PageContext.detect();
     if (App.host) {
       if (!App.running && (!nextCtx || nextCtx.routeKey !== App.ctx?.routeKey)) {
@@ -3923,8 +4516,24 @@
     if (!App.host && nextCtx) {
       App.mount(nextCtx);
     }
-  }, 1000);
+  };
 
-  const initialCtx = PageContext.detect();
-  if (initialCtx) App.mount(initialCtx);
+  // 监听 SPA 路由切换，并用低频兜底替代每秒全量 DOM 查询
+  try {
+    const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+    for (const method of ['pushState', 'replaceState']) {
+      const orig = pageWin.history?.[method];
+      if (typeof orig === 'function') {
+        pageWin.history[method] = function (...args) {
+          const ret = orig.apply(this, args);
+          setTimeout(() => syncRoute({ force: true }), 120);
+          return ret;
+        };
+      }
+    }
+  } catch {}
+  window.addEventListener('popstate', () => setTimeout(() => syncRoute({ force: true }), 120));
+  setInterval(() => syncRoute(), 2500);
+
+  syncRoute({ force: true });
 })();
