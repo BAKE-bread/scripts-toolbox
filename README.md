@@ -9,6 +9,8 @@ A toolbox of practical automation scripts, grouped by runtime. One folder per sc
 | 脚本 | 环境 | 说明 | 安装 |
 | --- | --- | --- | --- |
 | [x-media-archiver](tampermonkey/x-media-archiver/) | Tampermonkey / Violentmonkey | X（Twitter）喜欢列表与主页媒体原图归档，兼容新旧前端，可加宽瀑布流 | [一键安装](https://raw.githubusercontent.com/BAKE-bread/scripts-toolbox/main/tampermonkey/x-media-archiver/x-media-archiver.user.js) |
+| [x-keep-unliked-in-list](tampermonkey/x-keep-unliked-in-list/) | Tampermonkey / Violentmonkey | X（Twitter）喜欢列表取消点赞时阻止帖子瞬间消失，仅取消红心并原地保留 | [一键安装](https://raw.githubusercontent.com/BAKE-bread/scripts-toolbox/main/tampermonkey/x-keep-unliked-in-list/x-keep-unliked-in-list.user.js) |
+| [x-photos-videos-jpg](tampermonkey/x-photos-videos-jpg/) | Tampermonkey / Violentmonkey | X（Twitter）个人主页独立「照片 / 视频」免刷新标签切换 + 帖文图片真 JPEG 改写 | [一键安装](https://raw.githubusercontent.com/BAKE-bread/scripts-toolbox/main/tampermonkey/x-photos-videos-jpg/x-photos-videos-jpg.user.js) |
 | [xdown-sidebar-no-ads](qt/xdown-sidebar-no-ads/) | Qt QSS (XDown) | 隐藏 XDown 侧栏「状态」下方推广文案并停用链接，动态刷新后仍生效 | [下载主题](https://raw.githubusercontent.com/BAKE-bread/scripts-toolbox/main/qt/xdown-sidebar-no-ads/xdown-sidebar-no-ads.qbtheme) |
 
 ## 目录结构 / Layout
