@@ -2,9 +2,9 @@
 // @name         X 原图归档助手
 // @name:en      X Original Image Archiver
 // @namespace    https://github.com/BAKE-bread/scripts-toolbox
-// @version      3.1.1
-// @description  批量归档 X（Twitter）喜欢列表与用户主页媒体的原图（name=orig）；兼容新旧两版前端；支持敏感图、引用图、图视频混合贴、低清图升级、关注复检取赞、双份冗余存储，并可加宽瀑布流。
-// @description:en  Batch-archive original-resolution (name=orig) images from your X (Twitter) likes and profile media tabs. Works on both old and new X frontends; handles sensitive/quoted/mixed posts, low-res upgrade, redundant storage, and a wider timeline.
+// @version      3.2.0
+// @description  批量归档 X（Twitter）喜欢列表与用户主页媒体的原图（name=orig）；兼容新旧两版前端；支持后台标签页防休眠下载、取消点赞瞬间消失留痕找回与防误触确认、敏感图/引用图/混合贴、低清图升级、双份冗余存储与瀑布流加宽。
+// @description:en  Batch-archive original-resolution (name=orig) images from X (Twitter) likes and profile media tabs. Supports background-tab downloading via Web Worker timer, unlike-vanish recovery & optional manual confirm, old/new X frontends, low-res upgrade, and a wider timeline.
 // @author       BAKE-bread
 // @license      MIT
 // @homepageURL  https://github.com/BAKE-bread/scripts-toolbox/tree/main/tampermonkey/x-media-archiver
@@ -59,6 +59,9 @@
     UNLIKE_WINDOW_MS: 15 * 60 * 1000,
     UNLIKE_WINDOW_LIMIT: 35,
     UNLIKE_CONFIRM_TIMEOUT_MS: 8000,
+    UNLIKE_VANISH_CONFIRM_MS: 450,
+    RECENT_UNLIKED_MAX: 120,
+    BG_SCROLL_EXTRA_WAIT_MS: 400,
     MENU_TIMEOUT_MS: 2000,
     MEDIA_READY_TIMEOUT_MS: 2500,
     FETCH_TIMEOUT_MS: 60000,
@@ -85,6 +88,102 @@
   // 启动时记录默认缩放 DPR（例如 Windows 150% 缩放下为 1.5，600 CSS px = 900 物理 px）
   // 后续用户若手动 Ctrl+滚轮 缩放页面，不与浏览器原生缩放对抗
   const INITIAL_DPR = Number(window.devicePixelRatio) > 0 ? window.devicePixelRatio : 1;
+
+  // =========================================================================
+  // 1.5 后台标签页无节流定时器 (BgTimer) —— 突破 Chrome 后台 5 分钟 60s 限频
+  // =========================================================================
+  const BgTimer = {
+    _worker: null,
+    _blobUrl: '',
+    _refs: 0,
+    _seq: 0,
+    _callbacks: new Map(),
+    _mode: 'idle', // 'idle' | 'worker' | 'fallback'
+
+    acquire() {
+      BgTimer._refs++;
+      if (BgTimer._worker || BgTimer._refs > 1) return BgTimer._mode === 'worker';
+      if (typeof Worker !== 'function' || typeof Blob !== 'function' || typeof URL?.createObjectURL !== 'function') {
+        BgTimer._mode = 'fallback';
+        return false;
+      }
+      try {
+        const code = `const m=new Map();self.onmessage=e=>{const d=e.data;if(!d)return;if(d.op==='set'){m.set(d.id,setTimeout(()=>{m.delete(d.id);self.postMessage({id:d.id});},d.ms));}else if(d.op==='clear'){const t=m.get(d.id);if(t){clearTimeout(t);m.delete(d.id);}}};`;
+        const blobUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+        const worker = new Worker(blobUrl);
+        worker.onmessage = e => {
+          const id = e.data?.id;
+          const fn = BgTimer._callbacks.get(id);
+          if (fn) {
+            BgTimer._callbacks.delete(id);
+            try { fn(); } catch {}
+          }
+        };
+        worker.onerror = () => {
+          BgTimer._teardownWorker();
+          BgTimer._mode = 'fallback';
+        };
+        BgTimer._worker = worker;
+        BgTimer._blobUrl = blobUrl;
+        BgTimer._mode = 'worker';
+        return true;
+      } catch {
+        BgTimer._mode = 'fallback';
+        return false;
+      }
+    },
+
+    _teardownWorker() {
+      if (BgTimer._worker) {
+        try { BgTimer._worker.terminate(); } catch {}
+        BgTimer._worker = null;
+      }
+      if (BgTimer._blobUrl) {
+        try { URL.revokeObjectURL(BgTimer._blobUrl); } catch {}
+        BgTimer._blobUrl = '';
+      }
+      // 将尚未触发的回调立即按剩余逻辑或安全清空（cancel 语义由调用方 clearTimeout 保证）
+      BgTimer._callbacks.clear();
+    },
+
+    release() {
+      BgTimer._refs = Math.max(0, BgTimer._refs - 1);
+      if (BgTimer._refs === 0) {
+        BgTimer._teardownWorker();
+        BgTimer._mode = 'idle';
+      }
+    },
+
+    isWorkerActive() {
+      return Boolean(BgTimer._worker && BgTimer._mode === 'worker');
+    },
+
+    setTimeout(fn, ms) {
+      const delay = Math.max(0, Number(ms) || 0);
+      if (BgTimer._worker) {
+        const id = ++BgTimer._seq;
+        BgTimer._callbacks.set(id, fn);
+        try {
+          BgTimer._worker.postMessage({ op: 'set', id, ms: delay });
+          return { worker: true, id };
+        } catch {
+          BgTimer._callbacks.delete(id);
+        }
+      }
+      const tid = setTimeout(fn, delay);
+      return { worker: false, id: tid };
+    },
+
+    clearTimeout(handle) {
+      if (!handle) return;
+      if (handle.worker) {
+        BgTimer._callbacks.delete(handle.id);
+        try { BgTimer._worker?.postMessage({ op: 'clear', id: handle.id }); } catch {}
+      } else {
+        clearTimeout(handle.id);
+      }
+    },
+  };
 
   // =========================================================================
   // 2. 瀑布流宽度美化模块 (LayoutManager) —— 默认将 900px 物理宽度扩至 1200px
@@ -854,6 +953,7 @@
         rev: 0,
         records: {},
         unlikeTimes: [],
+        recentUnliked: [],
         archive: null,
         lastRun: null,
         prefs: {
@@ -861,6 +961,7 @@
           includeQuoted: true,
           includeReposts: false,
           includeMissingUpgrade: false,
+          confirmManualUnlike: false,
           batchLimit: CONFIG.BATCH_LIMIT,
         },
       };
@@ -954,12 +1055,18 @@
       out.unlikeTimes = Array.isArray(raw.unlikeTimes)
         ? [...new Set(raw.unlikeTimes.filter(t => Number.isFinite(t) && t > 0))].sort((a, b) => a - b)
         : [];
+      out.recentUnliked = Array.isArray(raw.recentUnliked)
+        ? raw.recentUnliked
+            .filter(x => x && /^\d+$/.test(String(x.id)) && typeof x.url === 'string')
+            .slice(0, CONFIG.RECENT_UNLIKED_MAX)
+        : [];
       const rawLimit = Number(raw.prefs?.batchLimit);
       out.prefs = {
         autoUnlike: typeof raw.prefs?.autoUnlike === 'boolean' ? raw.prefs.autoUnlike : true,
         includeQuoted: typeof raw.prefs?.includeQuoted === 'boolean' ? raw.prefs.includeQuoted : true,
         includeReposts: Boolean(raw.prefs?.includeReposts),
         includeMissingUpgrade: Boolean(raw.prefs?.includeMissingUpgrade),
+        confirmManualUnlike: Boolean(raw.prefs?.confirmManualUnlike),
         batchLimit: Number.isFinite(rawLimit)
           ? Math.max(CONFIG.BATCH_LIMIT_MIN, Math.min(CONFIG.BATCH_LIMIT_MAX, Math.round(rawLimit)))
           : CONFIG.BATCH_LIMIT,
@@ -1079,14 +1186,14 @@
         },
       };
       if (Store._pendingCommitTimer) return;
-      Store._pendingCommitTimer = setTimeout(() => {
+      Store._pendingCommitTimer = BgTimer.setTimeout(() => {
         Store.flushCommit();
       }, CONFIG.COMMIT_DEBOUNCE_MS);
     },
 
     flushCommit() {
       if (Store._pendingCommitTimer) {
-        clearTimeout(Store._pendingCommitTimer);
+        BgTimer.clearTimeout(Store._pendingCommitTimer);
         Store._pendingCommitTimer = null;
       }
       const args = Store._pendingCommitArgs;
@@ -1099,7 +1206,7 @@
     commit(scope, state, { forceOverwrite = false, clearPreImport = false, syncBackup = true } = {}) {
       if (!scope || !state) return;
       if (Store._pendingCommitTimer && Store._pendingCommitArgs?.scope === scope) {
-        clearTimeout(Store._pendingCommitTimer);
+        BgTimer.clearTimeout(Store._pendingCommitTimer);
         Store._pendingCommitTimer = null;
         Store._pendingCommitArgs = null;
       }
@@ -1365,6 +1472,28 @@
       return changed;
     },
 
+    recordUnliked(state, item) {
+      if (!state || !item?.id) return;
+      state.recentUnliked = Array.isArray(state.recentUnliked) ? state.recentUnliked : [];
+      const entry = {
+        id: String(item.id),
+        author: String(item.author || 'unknown'),
+        authorName: String(item.authorName || ''),
+        url: item.url || `https://x.com/${item.author || 'i'}/status/${item.id}`,
+        imageLink: MediaURL.parse(item.imageLink) ? (MediaURL.originalPreferred(item.imageLink) || item.imageLink) : '',
+        at: item.at || new Date().toISOString(),
+        source: item.source === 'manual' ? 'manual' : 'auto',
+      };
+      state.recentUnliked = [
+        entry,
+        ...state.recentUnliked.filter(x => x.id !== entry.id),
+      ].slice(0, CONFIG.RECENT_UNLIKED_MAX);
+    },
+
+    isUnlikedRecord(record) {
+      return Boolean(record && (/取消点赞|已未点赞|手动取赞/.test(record.outcome || '') || record.unlikedAt));
+    },
+
     queueLabel(record) {
       if (record.done) return '已处理';
       if (Store.pendingCheck(record)) return '待核实取消点赞';
@@ -1392,6 +1521,7 @@
           if (view === 'batch') return allowed.has(r.id);
           if (view === 'pending') return !r.done && !Store.pendingCheck(r);
           if (view === 'verify') return Store.pendingCheck(r);
+          if (view === 'unliked') return Store.isUnlikedRecord(r);
           if (view === 'issues') return Store.hasIssue(r);
           return Store.operated(r);
         })
@@ -1977,9 +2107,11 @@
       this.ctx = ctx;
       this.allowAnyXPage = allowAnyXPage;
       this.stopped = false;
+      this.destroyed = false;
       this.activeTimers = new Set();
       this.activeXhr = null;
       this.lastCdnAt = 0;
+      BgTimer.acquire();
     }
 
     abort() {
@@ -1988,6 +2120,15 @@
       this.activeTimers.clear();
       try { this.activeXhr?.abort?.(); } catch {}
       this.activeXhr = null;
+    }
+
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      for (const cancel of this.activeTimers) cancel();
+      this.activeTimers.clear();
+      this.activeXhr = null;
+      BgTimer.release();
     }
 
     guard() {
@@ -2003,13 +2144,14 @@
         if (!ignoreStop) {
           try { this.guard(); } catch (e) { reject(e); return; }
         }
+        let timer = null;
         const cancel = () => {
-          clearTimeout(timer);
+          BgTimer.clearTimeout(timer);
           this.activeTimers.delete(cancel);
           if (ignoreStop) resolve();
           else reject(new Error('已暂停，进度已保存'));
         };
-        const timer = setTimeout(() => {
+        timer = BgTimer.setTimeout(() => {
           this.activeTimers.delete(cancel);
           if (!ignoreStop) {
             try { this.guard(); } catch (e) { reject(e); return; }
@@ -2332,6 +2474,8 @@
   // 9. 页面交互：敏感图展开、关注检查、安全取消点赞 (PageActions)
   // =========================================================================
   const PageActions = {
+    _scriptClickingUnlike: false,
+
     async revealSensitiveMedia(article, includeQuoted, ctrl) {
       const quoteContainers = Scanner.findQuoteContainers(article, Scanner.tweetIdOf(article) || '');
       const btns = Scanner.findSensitiveRevealButtons(article, quoteContainers, includeQuoted ? 'all' : 'own');
@@ -2508,19 +2652,28 @@
       state.unlikeTimes.push(Date.now());
       Store.commit(scope, state, { clearPreImport: true, syncBackup: true });
 
-      button.click();
+      PageActions._scriptClickingUnlike = true;
+      try {
+        button.click();
+      } finally {
+        PageActions._scriptClickingUnlike = false;
+      }
 
       const deadline = Date.now() + CONFIG.UNLIKE_CONFIRM_TIMEOUT_MS;
       let confirmed = false;
+      let vanished = false;
       let vanishedSince = 0;
       while (Date.now() < deadline) {
-        await ctrl.wait(150, { ignoreStop: true });
+        await ctrl.wait(120, { ignoreStop: true });
         const cur = Scanner.findArticle(post.id);
         if (!cur) {
-          // 新版 X 取消点赞后可能直接把该帖从喜欢历史列表移除，持续消失 >=800ms 视为已确认
+          // X 取消点赞后可能直接把该帖从喜欢列表瞬间移除；仍停留在同页且持续消失 >=450ms 即确认已取消
+          const nowCtx = PageContext.detect();
+          if (!nowCtx || nowCtx.routeKey !== ctrl.ctx?.routeKey) break;
           if (!vanishedSince) vanishedSince = Date.now();
-          else if (Date.now() - vanishedSince >= 800) {
+          else if (Date.now() - vanishedSince >= CONFIG.UNLIKE_VANISH_CONFIRM_MS) {
             confirmed = true;
+            vanished = true;
             break;
           }
           continue;
@@ -2533,11 +2686,21 @@
         }
       }
       if (!confirmed) {
-        throw new Error('取消点赞未在界面确认，可在视图切到「待核实」手动确认');
+        throw new Error(`取消点赞未在界面确认 (@${post.author})，可在视图切到「待核实」手动确认`);
       }
       record.outcome = successLabel;
+      record.unlikedAt = new Date().toISOString();
+      Store.recordUnliked(state, {
+        id: record.id,
+        author: record.author,
+        authorName: record.authorName,
+        url: record.url,
+        imageLink: record.imageLink || record.files?.[0]?.downloadedURL || record.files?.[0]?.url || '',
+        at: record.unlikedAt,
+        source: 'auto',
+      });
       Store.touchRecord(record);
-      return { status: 'unliked' };
+      return { status: 'unliked', vanished };
     },
   };
 
@@ -2557,6 +2720,17 @@
     reset() {
       this.maxScrollTop = 0;
       this.maxScrollHeight = 0;
+      this.stallRounds = 0;
+      this.lockedRounds = 0;
+    }
+
+    onItemRemoved() {
+      // 当取消点赞导致帖子从喜欢列表瞬间消失、页面高度骤减时，动态回落水位，避免后续误判“卡住/到底”
+      const se = document.scrollingElement || document.documentElement;
+      const top = Math.round(se.scrollTop || window.scrollY || 0);
+      const height = Math.round(se.scrollHeight || 0);
+      this.maxScrollTop = Math.min(this.maxScrollTop, top);
+      this.maxScrollHeight = Math.min(this.maxScrollHeight, height);
       this.stallRounds = 0;
       this.lockedRounds = 0;
     }
@@ -2604,7 +2778,8 @@
         window.scrollBy({ top: step, behavior: 'instant' });
       }
 
-      const waitMs = atBottom ? CONFIG.SCROLL_BOTTOM_WAIT_MS : this.settleMs;
+      const baseWait = atBottom ? CONFIG.SCROLL_BOTTOM_WAIT_MS : this.settleMs;
+      const waitMs = document.hidden ? baseWait + CONFIG.BG_SCROLL_EXTRA_WAIT_MS : baseWait;
       await ctrl.wait(waitMs);
 
       const afterTop = Math.round(se.scrollTop || window.scrollY || 0);
@@ -2677,10 +2852,19 @@
     _lastFullRenderAt: 0,
     _renderTimer: null,
     _searchTimer: null,
+    _origTitle: '',
+    _tabTitlePrefix: '',
+    _unlikeBarDismissed: false,
+    _unlikeClickHandler: null,
 
     autoUnlike() {
       const cb = App.root?.querySelector('#autoUnlike');
       return cb ? cb.checked : (App.state?.prefs?.autoUnlike ?? true);
+    },
+
+    confirmManualUnlike() {
+      const cb = App.root?.querySelector('#confirmManualUnlike');
+      return cb ? cb.checked : Boolean(App.state?.prefs?.confirmManualUnlike);
     },
 
     includeQuoted() {
@@ -2719,27 +2903,55 @@
       return Math.max(CONFIG.GAP_MIN_MS, (Number.isFinite(sec) && sec > 0 ? sec : CONFIG.GAP_DEFAULT_SEC) * 1000);
     },
 
+    setTabTitle(tag) {
+      if (!tag) {
+        App.restoreTabTitle();
+        return;
+      }
+      if (!App._tabTitlePrefix) {
+        App._origTitle = document.title;
+      }
+      const nextPrefix = `[${tag}] `;
+      if (App._tabTitlePrefix === nextPrefix) return;
+      App._tabTitlePrefix = nextPrefix;
+      const base = App._origTitle || document.title.replace(/^\[[^\]]+\]\s*/, '');
+      document.title = `${nextPrefix}${base}`;
+    },
+
+    restoreTabTitle() {
+      if (!App._tabTitlePrefix) return;
+      const clean = App._origTitle || document.title.replace(/^\[[^\]]+\]\s*/, '');
+      App._tabTitlePrefix = '';
+      App._origTitle = '';
+      if (document.title !== clean) document.title = clean;
+    },
+
     renderStatus() {
       if (!App.root) return;
       const statusEl = App.root.querySelector('#status');
       if (statusEl && statusEl.textContent !== App.message) statusEl.textContent = App.message;
       const badge = App.root.querySelector('#badge');
       if (badge) {
-        const nextText = App.running ? (document.hidden ? '后台运行' : '运行中') : '就绪';
+        const nextText = App.running
+          ? (document.hidden ? (BgTimer.isWorkerActive() ? '后台运行·保活' : '后台运行') : '运行中')
+          : '就绪';
         const nextState = App.running ? 'run' : 'idle';
         if (badge.textContent !== nextText) badge.textContent = nextText;
         if (badge.dataset.state !== nextState) badge.dataset.state = nextState;
       }
     },
 
-    setStatus(text) {
+    setStatus(text, titleTag = '') {
       App.message = text;
       App.renderStatus();
+      if (App.running && titleTag) App.setTabTitle(titleTag);
     },
 
     scheduleRender() {
       if (!App.root) return;
       App.renderStatus();
+      // 后台标签页跳过 rAF 与 50 行表格 DOM 重绘，切回前台由 visibilitychange 立刻同步
+      if (document.hidden) return;
       if (App._renderRaf || App._renderTimer) return;
       const elapsed = Date.now() - App._lastFullRenderAt;
       if (App.running && elapsed < CONFIG.RENDER_MIN_INTERVAL_MS) {
@@ -3065,6 +3277,7 @@
       record.outcome = App.autoUnlike() ? '已保存（保留点赞）' : '已保存（未开自动取赞）';
       Store.touchRecord(record);
 
+      let vanishedOnUnlike = false;
       if (wantUnlike && record.follow === 'following') {
         if (Date.now() - startedDlAt > 15000 && Scanner.findArticle(post.id)) {
           record.follow = await PageActions.checkFollowStatus(post.id, post.author, ctrl);
@@ -3075,7 +3288,10 @@
             record.outcome = '已保存（原帖已未点赞）';
           } else if (unlikeRes?.status === 'offscreen') {
             record.outcome = '已保存（离屏未取赞）';
+          } else if (unlikeRes?.vanished) {
+            vanishedOnUnlike = true;
           }
+          if (unlikeRes?.status === 'unliked') App._unlikeBarDismissed = false;
         } else {
           record.outcome = '已保存（关注状态变化，保留点赞）';
         }
@@ -3084,6 +3300,7 @@
       }
       record.done = true;
       Store.touchRecord(record);
+      return { vanishedOnUnlike };
     },
 
     async ensureDirectoryReady() {
@@ -3287,6 +3504,7 @@
             const resuming = App.priorPostFailure(record);
             if (!App.batch.includes(record.id)) App.batch.push(record.id);
             App.message = `处理 ${App.batch.length}/${limit} · @${record.author}${next.fromHistory ? ' [补待处理]' : ''}`;
+            App.setTabTitle(`${App.batch.length}/${limit}`);
             App.updateRunProgress('running');
             App.renderStatus();
 
@@ -3300,7 +3518,8 @@
                 post = Store.savedPost(record);
               }
               if (!post) throw Utils.postError('原帖已被回收，继续后重试');
-              await App.processPost(post, record, App.ctrl);
+              const procRes = await App.processPost(post, record, App.ctrl);
+              if (procRes?.vanishedOnUnlike) scrollTracker.onItemRemoved();
               record.postFailure = false;
               record.lastError = '';
               record.counted = true;
@@ -3332,7 +3551,9 @@
             App.updateRunProgress(allDone ? 'completed' : deferredBatch ? 'completed-with-pending' : 'stopped');
           }
           App.running = false;
+          App.ctrl?.destroy();
           App.ctrl = null;
+          App.restoreTabTitle();
           App.commitState({ immediate: true, syncBackup: true });
           App.render();
         }
@@ -3543,7 +3764,7 @@
             };
 
             const skippedTotal = stats.skipped403 + stats.skippedDmca + stats.skipped404;
-            App.setStatus(`升级核查 ${stats.checked}/${stats.total} · 升级 ${stats.upgraded} · 跳过 ${skippedTotal} · ${item.name}`);
+            App.setStatus(`升级核查 ${stats.checked}/${stats.total} · 升级 ${stats.upgraded} · 跳过 ${skippedTotal} · ${item.name}`, `升级 ${stats.checked}/${stats.total}`);
 
             let fetched;
             try {
@@ -3693,7 +3914,9 @@
           Store.saveOrigCache(App.ctx.owner, App.origCache);
           App.commitState({ immediate: true, syncBackup: true });
           App.running = false;
+          App.ctrl?.destroy();
           App.ctrl = null;
+          App.restoreTabTitle();
           App.render();
         }
       });
@@ -3803,11 +4026,14 @@
               const res = await PageActions.unlikePost(post, rec, App.state, App.ctx.storageScope, App.ctrl, App.setStatus, '复检已取消点赞');
               if (res?.status === 'unliked') {
                 unlikedCount++;
+                App._unlikeBarDismissed = false;
+                if (res.vanished) scrollTracker.onItemRemoved();
               } else if (res?.status === 'already-unliked') {
                 rec.outcome = '已保存（原帖已未点赞）';
                 Store.touchRecord(rec);
               }
             }
+            App.setTabTitle(`复检 ${checkedCount}/${limit}`);
             App.commitState({ clearPreImport: true });
             App.scheduleRender();
           }
@@ -3819,7 +4045,9 @@
           App.message = `${e.message}（本次已查 ${checkedCount} · 取赞 ${unlikedCount}）`;
         } finally {
           App.running = false;
+          App.ctrl?.destroy();
           App.ctrl = null;
+          App.restoreTabTitle();
           App.commitState({ immediate: true, syncBackup: true });
           App.render();
         }
@@ -3904,7 +4132,9 @@
           App.message = e.message;
         } finally {
           App.running = false;
+          App.ctrl?.destroy();
           App.ctrl = null;
+          App.restoreTabTitle();
           App.commitState({ immediate: true, syncBackup: true });
           App.render();
         }
@@ -4059,12 +4289,37 @@
         ? `(CSS ${cssW}px @ ${Math.round(INITIAL_DPR * 100)}%)`
         : '(已关闭)';
 
-      r.querySelector('#dbMeta').textContent = `进度记录正常（双份防丢 · 第 ${App.state.rev || 0} 次保存）`;
+      r.querySelector('#dbMeta').textContent = `进度记录正常（双份防丢 · 第 ${App.state.rev || 0} 次保存 · 后台保活: ${typeof Worker === 'function' ? (BgTimer.isWorkerActive() ? 'Worker 运行中' : 'Web Worker 就绪') : '标准定时器'}）`;
       const preInfo = Store.getPreImportInfo(App.ctx.storageScope);
       const undoBtn = r.querySelector('#undoImportBtn');
       if (undoBtn) {
         undoBtn.hidden = !preInfo;
         if (preInfo) undoBtn.title = `撤销上次导入，恢复到 ${preInfo.count} 条记录`;
+      }
+
+      // 刚取赞防消失回看条（仅喜欢页且有最近取赞记录时显示）
+      const unlikedBar = r.querySelector('#recentUnlikeBar');
+      if (unlikedBar) {
+        const recent = isLikes && Array.isArray(App.state.recentUnliked) ? App.state.recentUnliked : [];
+        if (isLikes && recent.length > 0 && !App._unlikeBarDismissed) {
+          const latest = recent[0];
+          unlikedBar.hidden = false;
+          const postLink = unlikedBar.querySelector('#ruPostLink');
+          postLink.href = latest.url;
+          postLink.textContent = `@${latest.author}`;
+          postLink.title = `${latest.id} · ${latest.authorName || latest.author}（点开原帖可重新点赞）`;
+          const imgLink = unlikedBar.querySelector('#ruImgLink');
+          if (MediaURL.parse(latest.imageLink)) {
+            imgLink.hidden = false;
+            imgLink.href = MediaURL.originalPreferred(latest.imageLink) || latest.imageLink;
+          } else {
+            imgLink.hidden = true;
+          }
+          unlikedBar.querySelector('#ruTag').textContent = latest.source === 'manual' ? '刚手动取赞：' : '刚自动取赞：';
+          unlikedBar.querySelector('#ruCount').textContent = `近期 ${recent.length} 条`;
+        } else {
+          unlikedBar.hidden = true;
+        }
       }
 
       r.querySelectorAll('[data-likes-only]').forEach(el => { el.hidden = !isLikes; });
@@ -4235,6 +4490,8 @@
           #pageInfo { white-space: nowrap; font-size: 11.5px; }
           #prevPage, #nextPage { padding: 3px 7px; }
           #status { padding: 5px 8px; border-radius: 6px; background: #fffbeb; color: #92400e; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+          #recentUnlikeBar { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 6px; background: #f0fdf4; border: 1px solid #bbf7d0; color: #166534; font-size: 12px; flex-wrap: wrap; }
+          #recentUnlikeBar[hidden] { display: none; }
           #modeHint { padding: 5px 8px; border-radius: 6px; background: #eff6ff; color: #1e40af; font-size: 12px; }
           details.more { border: 1px solid #e2e8f0; border-radius: 6px; padding: 5px 8px; background: #f8fafc; }
           details.more > summary { padding: 2px 0; background: none; border: 0; font-weight: 500; font-size: 12px; color: #475569; }
@@ -4276,6 +4533,14 @@
               </label>
             </div>
             <div id="status"></div>
+            <div id="recentUnlikeBar" hidden>
+              <span id="ruTag">刚取赞：</span>
+              <a id="ruPostLink" target="_blank" rel="noopener noreferrer"></a>
+              <a id="ruImgLink" class="mini-link" target="_blank" rel="noopener noreferrer" hidden>原图</a>
+              <span id="ruCount" class="muted" style="margin-left:auto"></span>
+              <button id="ruViewBtn" class="mini-btn" type="button">看全部</button>
+              <button id="ruCloseBtn" class="mini-btn" type="button" title="收起提示（随时可在视图选“已取赞”找回）">×</button>
+            </div>
             <details class="more">
               <summary>更多工具与选项</summary>
               <div class="grp">
@@ -4306,6 +4571,7 @@
               <div class="grp">
                 <div class="row">
                   <label class="chk"><input id="includeQuoted" type="checkbox" ${App.state.prefs.includeQuoted ? 'checked' : ''}>含引用帖图</label>
+                  <label class="chk" data-likes-only title="在喜欢列表手动点红心取消点赞时弹窗确认，防止帖子瞬间消失找不到；不影响脚本自动取赞"><input id="confirmManualUnlike" type="checkbox" ${App.state.prefs.confirmManualUnlike ? 'checked' : ''}>手动取赞二次确认</label>
                   <label class="chk" data-profile-only title="勾选后同时下载该主页转推的他人的图片"><input id="includeReposts" type="checkbox" ${App.state.prefs.includeReposts ? 'checked' : ''}>含转推贴</label>
                   <label class="chk"><input id="browserMode" type="checkbox">浏览器兼容下载</label>
                 </div>
@@ -4331,6 +4597,7 @@
                 <option value="history">已操作</option>
                 <option value="batch">本批</option>
                 <option value="pending">待处理</option>
+                <option value="unliked">已取赞</option>
                 <option value="verify">待核实</option>
                 <option value="issues">缺图/异常</option>
                 <option value="all">全部</option>
@@ -4396,6 +4663,20 @@
       root.querySelector('#autoUnlike').onchange = e => {
         App.state.prefs.autoUnlike = e.target.checked;
         App.commitState();
+      };
+      root.querySelector('#confirmManualUnlike').onchange = e => {
+        App.state.prefs.confirmManualUnlike = e.target.checked;
+        App.commitState();
+      };
+      root.querySelector('#ruViewBtn').onclick = () => {
+        App.historyView = 'unliked';
+        App.historyPage = 0;
+        root.querySelector('#historyView').value = 'unliked';
+        App.render();
+      };
+      root.querySelector('#ruCloseBtn').onclick = () => {
+        App._unlikeBarDismissed = true;
+        App.render();
       };
       root.querySelector('#includeQuoted').onchange = e => {
         App.state.prefs.includeQuoted = e.target.checked;
@@ -4482,13 +4763,97 @@
         input.click();
       };
 
+      App._unlikeBarDismissed = false;
+      App._bindUnlikeGuard();
       App.initSavedDirectory(ctx.owner);
       // 不在挂载时被动扫描写盘，避免日常逛主页产生空白垃圾库与大量“待处理”记录
       App.render();
     },
 
+    _bindUnlikeGuard() {
+      App._unbindUnlikeGuard();
+      if (App.ctx?.kind !== 'likes') return;
+      const handler = e => {
+        if (PageActions._scriptClickingUnlike || !App.state || App.ctx?.kind !== 'likes') return;
+        const target = e.target instanceof Element ? e.target : null;
+        if (!target) return;
+        const btn = target.closest('[data-testid="unlike"], button[aria-pressed="true"]');
+        if (!btn) return;
+        const article = btn.closest('article');
+        if (!article || article.parentElement?.closest('article')) return;
+        const likeInfo = Scanner.findLikeButton(article);
+        if (!likeInfo.button || likeInfo.button !== btn || !likeInfo.liked) return;
+
+        const post = Scanner.extractTweet(article);
+        if (!post) return;
+
+        if (App.confirmManualUnlike()) {
+          const ok = window.confirm(
+            `确定要取消点赞 @${post.author} 的贴文吗？\n取消后该贴可能会瞬间从喜欢列表消失。\n\n${post.url}`
+          );
+          if (!ok) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+            return;
+          }
+        }
+
+        // 在 X 把帖子瞬间移除列表之前留痕，确保随时可点开原帖找回重赞
+        const firstImg = post.images?.[0]?.url || post.quotedImages?.[0]?.url || '';
+        const nowIso = new Date().toISOString();
+        Store.recordUnliked(App.state, {
+          id: post.id,
+          author: post.author,
+          authorName: post.authorName || '',
+          url: post.url,
+          imageLink: firstImg,
+          at: nowIso,
+          source: 'manual',
+        });
+        const existing = App.state.records[post.id];
+        if (existing) {
+          existing.unlikedAt = nowIso;
+          if (!/取消点赞/.test(existing.outcome || '')) {
+            existing.outcome = existing.done ? `${existing.outcome} · 手动取赞` : '手动取赞（已留痕）';
+          }
+          if (!existing.imageLink && firstImg) existing.imageLink = firstImg;
+          Store.touchRecord(existing);
+        } else {
+          App.state.records[post.id] = {
+            id: post.id,
+            author: post.author,
+            authorName: post.authorName || '',
+            url: post.url,
+            firstSeen: nowIso,
+            unlikedAt: nowIso,
+            imageLink: firstImg,
+            files: [],
+            done: false,
+            counted: false,
+            outcome: '手动取赞（已留痕）',
+          };
+          Store.rememberPost(App.state.records[post.id], post);
+        }
+        App._unlikeBarDismissed = false;
+        App.commitState();
+        App.scheduleRender();
+      };
+      document.addEventListener('click', handler, true);
+      App._unlikeClickHandler = handler;
+    },
+
+    _unbindUnlikeGuard() {
+      if (App._unlikeClickHandler) {
+        document.removeEventListener('click', App._unlikeClickHandler, true);
+        App._unlikeClickHandler = null;
+      }
+    },
+
     unmount() {
       if (!App.host) return;
+      App._unbindUnlikeGuard();
+      App.restoreTabTitle();
       Store.flushCommit();
       if (App._renderRaf) { cancelAnimationFrame(App._renderRaf); App._renderRaf = 0; }
       if (App._renderTimer) { clearTimeout(App._renderTimer); App._renderTimer = null; }
@@ -4506,7 +4871,9 @@
   LayoutManager.apply();
 
   document.addEventListener('visibilitychange', () => {
-    if (App.root) App.renderStatus();
+    if (!App.root) return;
+    if (document.hidden) App.renderStatus();
+    else App.render();
   });
   window.addEventListener('pagehide', () => {
     if (App.state && App.ctx) {
