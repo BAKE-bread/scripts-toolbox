@@ -2,7 +2,7 @@
 // @name         X 原图归档助手
 // @name:en      X Original Image Archiver
 // @namespace    https://github.com/BAKE-bread/scripts-toolbox
-// @version      3.1.0
+// @version      3.1.1
 // @description  批量归档 X（Twitter）喜欢列表与用户主页媒体的原图（name=orig）；兼容新旧两版前端；支持敏感图、引用图、图视频混合贴、低清图升级、关注复检取赞、双份冗余存储，并可加宽瀑布流。
 // @description:en  Batch-archive original-resolution (name=orig) images from your X (Twitter) likes and profile media tabs. Works on both old and new X frontends; handles sensitive/quoted/mixed posts, low-res upgrade, redundant storage, and a wider timeline.
 // @author       BAKE-bread
@@ -58,7 +58,7 @@
     UNLIKE_GAP_MS: 8000,
     UNLIKE_WINDOW_MS: 15 * 60 * 1000,
     UNLIKE_WINDOW_LIMIT: 35,
-    UNLIKE_CONFIRM_TIMEOUT_MS: 5000,
+    UNLIKE_CONFIRM_TIMEOUT_MS: 8000,
     MENU_TIMEOUT_MS: 2000,
     MEDIA_READY_TIMEOUT_MS: 2500,
     FETCH_TIMEOUT_MS: 60000,
@@ -1291,12 +1291,17 @@
       const images = Store.normalizeImageList(p.images);
       if (images.length !== p.images.length) return null;
       const quotedImages = Store.normalizeImageList(p.quotedImages || []);
+      // 兼容旧版混合贴快照：视频会占用媒体槽位，导致 maxPhotoIndex > 静态图数而被误标为 incomplete: true
+      const normalizedIncomplete = Boolean(p.incomplete && !p.hasVideo);
+      const normalizedSlots = p.hasVideo ? Math.max(images.length, 0) : p.photoSlots;
       return {
         ...p,
         author: record.author,
         url: record.url,
         images,
         quotedImages,
+        photoSlots: normalizedSlots,
+        incomplete: normalizedIncomplete,
         hasQuotedVideo: Boolean(p.hasQuotedVideo),
         hasOwnSensitiveOverlay: Boolean(p.hasOwnSensitiveOverlay || p.hasSensitiveOverlay),
         hasQuotedSensitiveOverlay: Boolean(p.hasQuotedSensitiveOverlay),
@@ -1844,7 +1849,10 @@
       const expectedOwnSlots = hasVideo
         ? Math.max(domSlotCount, ownImages.length)
         : Math.max(maxPhotoIndex, domSlotCount, ownImages.length);
-      const incomplete = storeAuthoritative ? false : (expectedOwnSlots > ownImages.length);
+      // 混合贴（含视频）中视频会占槽位，只要当前拿到的静态图数量不少于 DOM 静态图槽位即视为完整
+      const incomplete = storeAuthoritative
+        ? false
+        : (hasVideo ? (domSlotCount > ownImages.length) : (expectedOwnSlots > ownImages.length));
       const authorName = Scanner.findAuthorDisplayName(article, post.author);
       const likeState = Scanner.findLikeButton(article);
 
@@ -2923,8 +2931,9 @@
         Store.touchRecord(record);
         return;
       }
-      if (post.incomplete) {
-        throw Utils.postError('组图未完整加载，请展开后继续');
+      if (post.incomplete && !post.hasVideo) {
+        const where = Scanner.findArticle(post.id) ? '' : ' [离屏历史快照]';
+        throw Utils.postError(`组图未完整加载 (@${post.author})${where}，请展开后继续`);
       }
       if (!targetImages.length) {
         if (incQuoted && post.hasQuotedVideo) {
@@ -3019,7 +3028,9 @@
       if (origCacheDirty) Store.saveOrigCache(App.ctx.owner, App.origCache);
 
       if (missing) {
-        record.outcome = `已存部分图，${missing}张缺图`;
+        record.outcome = record.files.length > 0
+          ? `已存部分图，${missing}张缺图`
+          : `缺图：${missing}张不可用`;
         record.done = true;
         Store.touchRecord(record);
         return;
@@ -3159,6 +3170,7 @@
             App.setStatus(`单独处理 @${rec.author} (${rec.id})...`);
             await App.processPost(post, rec, App.ctrl);
             rec.postFailure = false;
+            rec.lastError = '';
             rec.counted = true;
             rec.lastVisit = new Date().toISOString();
             Store.touchRecord(rec);
@@ -3199,6 +3211,7 @@
                 if (!post) throw Utils.postError('快照已失效');
                 await App.processPost(post, rec, App.ctrl);
                 rec.postFailure = false;
+                rec.lastError = '';
                 rec.counted = true;
                 rec.lastVisit = new Date().toISOString();
                 Store.touchRecord(rec);
@@ -3289,6 +3302,7 @@
               if (!post) throw Utils.postError('原帖已被回收，继续后重试');
               await App.processPost(post, record, App.ctrl);
               record.postFailure = false;
+              record.lastError = '';
               record.counted = true;
               record.lastVisit = new Date().toISOString();
               Store.touchRecord(record);
@@ -4199,7 +4213,8 @@
       const root = host.attachShadow({ mode: 'open' });
       root.innerHTML = `
         <style>
-          :host { position: fixed; right: 14px; bottom: 14px; z-index: 2147483640; width: min(580px, 94vw); font: 12.5px/1.45 system-ui, -apple-system, sans-serif; color: #161d26; }
+          *, *::before, *::after { box-sizing: border-box; }
+          :host { position: fixed; right: 14px; bottom: 14px; z-index: 2147483640; width: min(600px, 95vw); font: 12.5px/1.45 system-ui, -apple-system, sans-serif; color: #161d26; }
           .card { background: #fff; border: 1px solid #cbd5e1; border-radius: 10px; box-shadow: 0 8px 28px rgba(15,23,42,.18); overflow: hidden; }
           summary { list-style: none; display: flex; align-items: center; gap: 8px; padding: 9px 12px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; cursor: pointer; font-weight: 600; user-select: none; }
           summary::-webkit-details-marker { display: none; }
@@ -4207,16 +4222,18 @@
           .badge { font-size: 11px; padding: 1px 7px; border-radius: 99px; background: #e2e8f0; color: #334155; font-weight: 500; margin-left: auto; white-space: nowrap; }
           .badge[data-state="run"] { background: #dcfce7; color: #166534; }
           .muted { color: #64748b; font-size: 12px; }
-          .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-          button, input, select { font: inherit; border: 1px solid #cbd5e1; border-radius: 6px; padding: 4px 9px; background: #fff; color: inherit; }
-          button { cursor: pointer; }
+          .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+          button, input, select { font: inherit; border: 1px solid #cbd5e1; border-radius: 6px; padding: 4px 8px; background: #fff; color: inherit; }
+          button { cursor: pointer; white-space: nowrap; }
           button:hover:not(:disabled) { background: #f1f5f9; }
           button:disabled { opacity: .45; cursor: not-allowed; }
           button.primary { background: #0f172a; color: #fff; border-color: #0f172a; }
           button.primary:hover:not(:disabled) { background: #1e293b; }
           button.warn { color: #b91c1c; border-color: #fecaca; }
-          input[type=number] { width: 58px; padding: 3px 6px; }
-          input[type=search], input[type=url] { flex: 1; min-width: 120px; padding: 4px 8px; }
+          input[type=number] { width: 56px; padding: 3px 6px; }
+          input[type=search], input[type=url] { flex: 1 1 100px; min-width: 90px; padding: 4px 8px; }
+          #pageInfo { white-space: nowrap; font-size: 11.5px; }
+          #prevPage, #nextPage { padding: 3px 7px; }
           #status { padding: 5px 8px; border-radius: 6px; background: #fffbeb; color: #92400e; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
           #modeHint { padding: 5px 8px; border-radius: 6px; background: #eff6ff; color: #1e40af; font-size: 12px; }
           details.more { border: 1px solid #e2e8f0; border-radius: 6px; padding: 5px 8px; background: #f8fafc; }
