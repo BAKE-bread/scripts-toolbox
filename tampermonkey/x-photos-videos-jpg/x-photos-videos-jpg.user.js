@@ -2,7 +2,7 @@
 // @name         X 照片 / 视频独立标签 + JPG 图片
 // @name:en      X Split Photos & Videos Tabs + True JPEG
 // @namespace    https://github.com/BAKE-bread/scripts-toolbox
-// @version      2.0.0
+// @version      2.1.0
 // @description  将 X（Twitter）个人主页的「媒体」拆分为独立的「照片」与「视频」标签，免整页刷新静默切换并保留返回滚动位置；同时将帖文图片的 src/srcset 转为真正的 JPEG（含失败自动回退）。
 // @description:en Split X (Twitter) profile Media tab into standalone Photos and Videos tabs with silent SPA switching and scroll restoration, while rewriting post image src/srcset to true JPEG with automatic fallback.
 // @author       BAKE-bread
@@ -127,10 +127,20 @@
         pointer-events: none !important;
         visibility: hidden !important;
       }
-      /* 隐藏 Photos 与 Videos 选项卡内部的下拉箭头 SVG */
-      [role="tablist"] [data-x-role="photos-tab"] svg,
-      [role="tablist"] [data-x-role="videos-tab"] svg {
+      /* 隐藏 Photos 与 Videos 选项卡内部的下拉箭头及占位容器，消除未激活态 12px 水平平移与居中偏移 */
+      [role="tablist"] :is([data-x-role="photos-tab"], [data-x-role="videos-tab"]) :is(svg, span.shrink-0:has(svg), span[class*="size-4"]:has(svg)) {
         display: none !important;
+      }
+      [role="tablist"] :is([data-x-role="photos-tab"], [data-x-role="videos-tab"]) .pe-2 {
+        padding-inline-end: 0 !important;
+      }
+      [role="tablist"] :is([data-x-role="photos-tab"], [data-x-role="videos-tab"]) .gap-2 {
+        gap: 0 !important;
+      }
+      [role="tablist"] :is([data-x-role="photos-tab"], [data-x-role="videos-tab"]) span {
+        translate: none !important;
+        transform: none !important;
+        transition-property: color, opacity !important;
       }
       [data-x-role="photos-tab"],
       [data-x-role="videos-tab"] {
@@ -194,6 +204,11 @@
   // 仅改写帖文静态照片（/media/...）；跳过 GIF、头像、视频封面与卡片图
   function toJpegUrl(value) {
     if (!value || typeof value !== 'string') return value;
+    // 高速预筛：绝大多数头像/图标/数据 URI 直接跳过，避免构造大量 URL 对象消耗 CPU
+    if (!value.includes('pbs.twimg.com/media/')) return value;
+    if (value.includes('format=jpg') && !/\.(?:webp|png|avif)(?=:|$|\?)/i.test(value)) {
+      return value;
+    }
     let url;
     try {
       url = new URL(value);
@@ -254,7 +269,15 @@
 
   function scanImages(root) {
     if (!config.forceJpg || !root) return;
-    if (root.nodeType === 1) fixImageElement(root);
+    if (root.nodeType === 1) {
+      const tag = root.tagName;
+      if (tag === 'IMG' || tag === 'SOURCE') {
+        fixImageElement(root);
+        return;
+      }
+      // 叶子文本/图标节点不含子元素，直接跳过 querySelectorAll 大幅降低滚动 CPU 开销
+      if (root.childElementCount === 0) return;
+    }
     if (typeof root.querySelectorAll === 'function') {
       root.querySelectorAll('img,source').forEach(fixImageElement);
     }
@@ -298,6 +321,7 @@
   let pendingTargetMode = null; // 'photos' | 'videos' | null
   let currentActiveMode = 'photos'; // 'photos' | 'videos'
   let lastHandledPath = '';
+  let mountedState = null; // { tablist, photosWrapper, nativeLink, videosWrapper, username, isMedia }
 
   const NON_PROFILE_ROOTS = new Set([
     'home', 'explore', 'notifications', 'messages', 'settings', 'i', 'compose',
@@ -504,6 +528,7 @@
           setSilentMenuHide(false);
           isExecutingSwitch = false;
           pendingTargetMode = null;
+          setTabLabel(nativeTab, getLocalizedLabels().photos);
           updateTabVisuals();
           if (callback) callback(switchConfirmed);
         }, 80);
@@ -596,11 +621,34 @@
     });
   }
 
+  function isTabsAlreadyMounted(info) {
+    if (
+      !info ||
+      !mountedState ||
+      mountedState.username !== info.username ||
+      mountedState.isMedia !== info.isMedia ||
+      !mountedState.tablist?.isConnected ||
+      !mountedState.photosWrapper?.isConnected ||
+      !mountedState.nativeLink?.isConnected ||
+      !mountedState.videosWrapper?.isConnected ||
+      mountedState.photosWrapper.nextElementSibling !== mountedState.videosWrapper
+    ) {
+      return false;
+    }
+    const labels = getLocalizedLabels();
+    return Boolean(mountedState.nativeLink.textContent?.includes(labels.photos));
+  }
+
   function syncProfileTabs() {
     installStyle();
     const info = getProfilePathInfo();
     if (!info) {
       // 帖文弹层打开期间保留背后的个人页标签，避免回退时重建时间线
+      return;
+    }
+
+    // O(1) 快速路径：当前主页的「照片 / 视频」标签已就位且未被 React 替换，免全页 querySelectorAll
+    if (isTabsAlreadyMounted(info)) {
       return;
     }
 
@@ -710,6 +758,14 @@
       });
     }
 
+    mountedState = {
+      tablist,
+      photosWrapper: nativeWrapper,
+      nativeLink,
+      videosWrapper,
+      username: info.username,
+      isMedia: info.isMedia,
+    };
     updateTabVisuals();
   }
 
@@ -787,39 +843,76 @@
   });
 
   window.addEventListener('xpv-location-change', () => {
+    mountedState = null;
+    // 路由切换后立刻在下一帧同步标签，不再额外等待 80ms 造成可见位置跳动
+    scheduleTabSync({ leading: true });
     setTimeout(() => {
       syncProfileTabs();
       handleMediaNavigation();
     }, 80);
   });
 
+  let tabsRafId = 0;
   let tabsDebounceTimer = null;
-  function scheduleTabSync() {
-    if (tabsDebounceTimer) clearTimeout(tabsDebounceTimer);
+
+  function runTabSyncNow() {
+    syncProfileTabs();
+    if (!isExecutingSwitch) {
+      handleMediaNavigation();
+    }
+  }
+
+  function scheduleTabSync({ leading = false } = {}) {
+    const info = getProfilePathInfo();
+    // 非个人主页（如 /home、/i/history/likes）绝不触发标签栏 DOM 扫描
+    if (!info) {
+      if (!isTweetDetailPath()) lastHandledPath = '';
+      return;
+    }
+
+    // 标签尚未挂载时走首帧 rAF（<16ms）立刻分裂，彻底消除原 100ms 防抖饥饿造成的刷新跳动
+    if (leading || !isTabsAlreadyMounted(info)) {
+      if (!tabsRafId) {
+        const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn => setTimeout(fn, 0));
+        tabsRafId = raf(() => {
+          tabsRafId = 0;
+          runTabSyncNow();
+        });
+      }
+      return;
+    }
+
+    if (tabsDebounceTimer) return;
     tabsDebounceTimer = setTimeout(() => {
       tabsDebounceTimer = null;
-      syncProfileTabs();
-      if (!isExecutingSwitch) {
-        handleMediaNavigation();
-      }
-    }, 100);
+      runTabSyncNow();
+    }, 120);
   }
 
   const observer = new MutationObserver(mutations => {
     let tabsMayHaveChanged = false;
+    const onProfileRoute = Boolean(getProfilePathInfo());
+
     for (const m of mutations) {
       if (m.type === 'attributes') {
         if (m.attributeName === 'src' || m.attributeName === 'srcset') {
           fixImageElement(m.target);
-        } else if (m.attributeName === 'data-active') {
+        } else if (m.attributeName === 'data-active' && onProfileRoute) {
+          mountedState = null;
           tabsMayHaveChanged = true;
         }
       } else if (m.type === 'childList') {
-        for (const node of m.addedNodes) {
-          if (node.nodeType === 1) scanImages(node);
+        if (config.forceJpg) {
+          for (const node of m.addedNodes) {
+            if (node.nodeType === 1) scanImages(node);
+          }
         }
-        if (!m.target.closest?.('[data-x-custom-tab="true"]')) {
-          tabsMayHaveChanged = true;
+        if (onProfileRoute && !tabsMayHaveChanged) {
+          const t = m.target;
+          // 帖文流滚动（<article> 内部变化）不会改变顶部个人页标签栏，直接跳过
+          if (t && t.nodeType === 1 && !t.closest?.('article, [data-x-custom-tab="true"]')) {
+            tabsMayHaveChanged = true;
+          }
         }
       }
     }
@@ -861,5 +954,5 @@
     scheduleTabSync();
   });
 
-  log('x-photos-videos-jpg v2.0.0 initialized.');
+  log('x-photos-videos-jpg v2.1.0 initialized.');
 })();
