@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.3.0
+- **消除刷新页面时的布局宽度跳动（CLS 位置闪烁）**：
+  - 将 `@run-at` 提前至 `document-start`，在页面首次绘制前即同步注入瀑布流加宽样式（`LayoutManager.apply()`），消除旧版在 `document-idle`（约 1.4 秒后）突然将页面主栏由 `600px` 跳宽到 `800px/1200px` 物理宽度的剧烈位移；面板挂载与路由监听仍保持在 `DOMContentLoaded` 后初始化。
+- **大幅降低批量运行与空闲标签页的 CPU 占用**：
+  - 新增 `XStore.readFollowStatus()`，直接从 X 内存（Relay `relationship_perspectives.following` / Redux `entities.users`）读取作者关注状态并校验用户名，批量处理与关注复检免去逐条开关「更多」下拉菜单与 Base UI 动画轮询（无法读取时仍自动回退菜单）。
+  - 遇到 X 喜欢历史中服务端本身返回「原帖已未点赞」的帖子时，也会通过 `XStore.readFollowStatus()` 准确记录「已关注 / 未关注」，不再统一显示为「未知」。
+  - `Store` 写盘防抖由 `800ms` 放宽至 `2500ms`、备库同步间隔放宽至 `10` 次，且单帖内不再每张图重复触发全库序列化（暂停/停止/完成/`pagehide` 仍立即落盘）。
+  - 修复 `syncRoute()` 在 `/home` 等非支持单段路径上每隔 2.5 秒重复执行 `PageContext.detect()` DOM 查询的问题，兜底轮询降频至 `6000ms` 并对保留路径直接短路。
+
 ## 3.2.0
 - **适配「取消点赞后帖子瞬间从喜欢列表消失」**：
   - `PageActions.unlikePost` 检测到帖子点击取赞后从喜欢列表瞬间消失，持续 450ms 即快速确认成功，不再久等或误报待核实；同时触发 `ScrollTracker.onItemRemoved()` 动态校准列表高度/滚动水位，避免列表缩短导致提前误判停滚。

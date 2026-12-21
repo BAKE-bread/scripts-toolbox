@@ -2,9 +2,9 @@
 // @name         X 原图归档助手
 // @name:en      X Original Image Archiver
 // @namespace    https://github.com/BAKE-bread/scripts-toolbox
-// @version      3.2.0
-// @description  批量归档 X（Twitter）喜欢列表与用户主页媒体的原图（name=orig）；兼容新旧两版前端；支持后台标签页防休眠下载、取消点赞瞬间消失留痕找回与防误触确认、敏感图/引用图/混合贴、低清图升级、双份冗余存储与瀑布流加宽。
-// @description:en  Batch-archive original-resolution (name=orig) images from X (Twitter) likes and profile media tabs. Supports background-tab downloading via Web Worker timer, unlike-vanish recovery & optional manual confirm, old/new X frontends, low-res upgrade, and a wider timeline.
+// @version      3.3.0
+// @description  批量归档 X（Twitter）喜欢列表与用户主页媒体的原图（name=orig）；兼容新旧两版前端；支持后台标签页防休眠下载、内存直读关注状态降 CPU、首帧防闪烁瀑布流加宽、敏感图/引用图/混合贴、低清图升级与双份冗余存储。
+// @description:en  Batch-archive original-resolution (name=orig) images from X (Twitter) likes and profile media tabs. Supports background-tab downloading via Web Worker timer, zero-menu in-memory follow detection, zero-flicker wider timeline at document-start, old/new X frontends, and low-res upgrade.
 // @author       BAKE-bread
 // @license      MIT
 // @homepageURL  https://github.com/BAKE-bread/scripts-toolbox/tree/main/tampermonkey/x-media-archiver
@@ -21,7 +21,7 @@
 // @grant        GM_deleteValue
 // @grant        GM_listValues
 // @grant        unsafeWindow
-// @run-at       document-idle
+// @run-at       document-start
 // @noframes
 // ==/UserScript==
 
@@ -36,8 +36,8 @@
     BATCH_LIMIT: 100,
     BATCH_LIMIT_MIN: 10,
     BATCH_LIMIT_MAX: 500,
-    COMMIT_DEBOUNCE_MS: 800,
-    BACKUP_EVERY_N_COMMITS: 5,
+    COMMIT_DEBOUNCE_MS: 2500,
+    BACKUP_EVERY_N_COMMITS: 10,
     RENDER_MIN_INTERVAL_MS: 220,
     GAP_MIN_MS: 1000,
     GAP_DEFAULT_SEC: 2,
@@ -215,6 +215,8 @@
     },
 
     apply(prefs = LayoutManager.loadPrefs()) {
+      const mount = document.head || document.documentElement;
+      if (!mount) return null;
       let style = document.getElementById(LayoutManager.STYLE_ID);
       if (!prefs.enabled) {
         style?.remove();
@@ -226,7 +228,7 @@
       if (!style) {
         style = document.createElement('style');
         style.id = LayoutManager.STYLE_ID;
-        (document.head || document.documentElement).append(style);
+        mount.append(style);
       }
       style.textContent = `
         /* X 瀑布流宽度自适应加宽（目标 ${prefs.targetPx}px 物理宽 / ${cssW}px CSS @ DPR ${INITIAL_DPR}） */
@@ -914,6 +916,65 @@
         return null;
       } catch {
         return null;
+      }
+    },
+
+    _readFollowFromRelayEnv(env, tweetId, expectedAuthor = '') {
+      const source = env?.getStore?.()?.getSource?.();
+      if (!source) return 'unknown';
+      const rootRec = source.get(`TweetResults:${tweetId}`) || source.get(`Tweet:${tweetId}`);
+      if (!rootRec) return 'unknown';
+      const deref = v => (v && v.__ref ? source.get(v.__ref) : (v && typeof v === 'object' ? v : null));
+      let tw = rootRec;
+      for (let i = 0; i < 4 && tw; i++) {
+        if (tw.__typename === 'Tweet' || tw.core || tw.legacy) break;
+        tw = deref(tw.result) || deref(tw.tweet);
+      }
+      if (!tw) return 'unknown';
+      const ur = deref(deref(tw.core)?.user_results);
+      const u = deref(ur?.result);
+      const user = u?.__typename === 'User' ? u : deref(u?.user);
+      if (!user) return 'unknown';
+      const screenName = deref(user.core)?.screen_name || deref(user.legacy)?.screen_name || user.screen_name || '';
+      if (expectedAuthor && screenName && screenName.toLowerCase() !== expectedAuthor.toLowerCase()) {
+        return 'unknown';
+      }
+      const rel = deref(user.relationship_perspectives);
+      if (typeof rel?.following === 'boolean') return rel.following ? 'following' : 'not-following';
+      const leg = deref(user.legacy);
+      if (typeof leg?.following === 'boolean') return leg.following ? 'following' : 'not-following';
+      return 'unknown';
+    },
+
+    _readFollowFromRedux(tweetId, expectedAuthor = '') {
+      const st = XStore._reduxStore?.getState?.();
+      const tweet = st?.entities?.tweets?.entities?.[tweetId];
+      const uid = tweet?.user_id_str || tweet?.user;
+      const user = uid ? st?.entities?.users?.entities?.[uid] : null;
+      if (!user) return 'unknown';
+      if (expectedAuthor && user.screen_name && user.screen_name.toLowerCase() !== expectedAuthor.toLowerCase()) {
+        return 'unknown';
+      }
+      if (typeof user.following === 'boolean') return user.following ? 'following' : 'not-following';
+      return 'unknown';
+    },
+
+    /**
+     * 优先直接从 X 内存（Relay / Redux Store）读取作者关注状态，免开关下拉菜单以大幅降低 CPU 与闪烁
+     */
+    readFollowStatus(tweetId, expectedAuthor = '') {
+      try {
+        XStore._locateStores();
+        for (const env of XStore._relayEnvs) {
+          const res = XStore._readFollowFromRelayEnv(env, tweetId, expectedAuthor);
+          if (res !== 'unknown') return res;
+        }
+        if (XStore._reduxStore) {
+          return XStore._readFollowFromRedux(tweetId, expectedAuthor);
+        }
+        return 'unknown';
+      } catch {
+        return 'unknown';
       }
     },
   };
@@ -2580,6 +2641,12 @@
     },
 
     async checkFollowStatus(id, author, ctrl) {
+      // 优先直接读取 X 内存中的 relationship_perspectives.following（零菜单闪烁、大幅降 CPU）
+      const fromStore = XStore.readFollowStatus(id, author);
+      if (fromStore === 'following' || fromStore === 'not-following') {
+        return fromStore;
+      }
+
       const article = Scanner.findArticle(id);
       const moreBtn = article ? Scanner.findMoreButton(article) : null;
       if (!moreBtn) return 'unknown';
@@ -3175,11 +3242,11 @@
 
       if (wantUnlike) {
         if (alreadyUnlikedOnPage) {
-          record.follow = record.follow || 'unknown';
+          const storeFollow = XStore.readFollowStatus(post.id, post.author);
+          record.follow = storeFollow !== 'unknown' ? storeFollow : (record.follow || 'unknown');
         } else {
           record.follow = onPage ? await PageActions.checkFollowStatus(post.id, post.author, ctrl) : 'unknown';
           Store.touchRecord(record);
-          App.commitState({ clearPreImport: true });
         }
       } else if (!isLikesMode) {
         record.follow = 'profile';
@@ -3235,7 +3302,7 @@
           completedAt: new Date().toISOString(),
         });
         Store.touchRecord(record);
-        App.commitState({ clearPreImport: true });
+        if (i === targetImages.length - 1) App.commitState({ clearPreImport: true });
       }
       if (origCacheDirty) Store.saveOrigCache(App.ctx.owner, App.origCache);
 
@@ -4866,32 +4933,44 @@
   };
 
   // =========================================================================
-  // 12. 全站瀑布流样式注入与低开销 SPA 路由监听
+  // 12. 全站瀑布流样式首帧注入与低开销 SPA 路由监听
   // =========================================================================
+  // 在 document-start 立刻应用瀑布流宽度样式，避免页面先按 600px 绘制后再跳宽造成视觉闪烁 (CLS)
   LayoutManager.apply();
 
-  document.addEventListener('visibilitychange', () => {
-    if (!App.root) return;
-    if (document.hidden) App.renderStatus();
-    else App.render();
-  });
-  window.addEventListener('pagehide', () => {
-    if (App.state && App.ctx) {
-      if (App.running) App.updateRunProgress('running');
-      Store.commit(App.ctx.storageScope, App.state, { syncBackup: true });
-    } else {
-      Store.flushCommit();
-    }
-  });
-
+  let appBootstrapped = false;
   let lastCheckedHref = '';
+  let lastMissHref = '';
+  let lastMissCount = 0;
+
+  const isSupportedCandidatePath = pathname => {
+    const clean = String(pathname || '').replace(/\/+$/, '');
+    if (/^\/i\/history\/likes$/i.test(clean)) return true;
+    const parts = clean.split('/').filter(Boolean);
+    if (parts.length < 1 || parts.length > 2) return false;
+    const first = parts[0].toLowerCase();
+    if (!/^[a-z0-9_]{1,15}$/i.test(first) || CONFIG.RESERVED_PATHS.has(first)) return false;
+    if (parts.length === 1) return true;
+    const second = parts[1].toLowerCase();
+    return second === 'media' || second === 'likes';
+  };
+
   const syncRoute = ({ force = false } = {}) => {
     const href = location.href;
-    if (!force && href === lastCheckedHref && (App.host || !/^\/([^/]+(?:\/media|\/likes)?|i\/history\/likes)\/?$/i.test(location.pathname))) {
-      return;
+    if (!force && href === lastCheckedHref) {
+      if (App.host) return;
+      if (!isSupportedCandidatePath(location.pathname)) return;
+      if (lastMissHref === href && lastMissCount >= 3) return;
     }
     lastCheckedHref = href;
     const nextCtx = PageContext.detect();
+    if (!nextCtx) {
+      lastMissCount = lastMissHref === href ? lastMissCount + 1 : 1;
+      lastMissHref = href;
+    } else {
+      lastMissHref = '';
+      lastMissCount = 0;
+    }
     if (App.host) {
       if (!App.running && (!nextCtx || nextCtx.routeKey !== App.ctx?.routeKey)) {
         App.unmount();
@@ -4902,22 +4981,48 @@
     }
   };
 
-  // 监听 SPA 路由切换，并用低频兜底替代每秒全量 DOM 查询
-  try {
-    const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
-    for (const method of ['pushState', 'replaceState']) {
-      const orig = pageWin.history?.[method];
-      if (typeof orig === 'function') {
-        pageWin.history[method] = function (...args) {
-          const ret = orig.apply(this, args);
-          setTimeout(() => syncRoute({ force: true }), 120);
-          return ret;
-        };
-      }
-    }
-  } catch {}
-  window.addEventListener('popstate', () => setTimeout(() => syncRoute({ force: true }), 120));
-  setInterval(() => syncRoute(), 2500);
+  const bootstrapApp = () => {
+    if (appBootstrapped) return;
+    appBootstrapped = true;
+    LayoutManager.apply();
 
-  syncRoute({ force: true });
+    document.addEventListener('visibilitychange', () => {
+      if (!App.root) return;
+      if (document.hidden) App.renderStatus();
+      else App.render();
+    });
+    window.addEventListener('pagehide', () => {
+      if (App.state && App.ctx) {
+        if (App.running) App.updateRunProgress('running');
+        Store.commit(App.ctx.storageScope, App.state, { syncBackup: true });
+      } else {
+        Store.flushCommit();
+      }
+    });
+
+    // 监听 SPA 路由切换，并用极低频兜底替代高频 DOM 轮询
+    try {
+      const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+      for (const method of ['pushState', 'replaceState']) {
+        const orig = pageWin.history?.[method];
+        if (typeof orig === 'function') {
+          pageWin.history[method] = function (...args) {
+            const ret = orig.apply(this, args);
+            setTimeout(() => syncRoute({ force: true }), 120);
+            return ret;
+          };
+        }
+      }
+    } catch {}
+    window.addEventListener('popstate', () => setTimeout(() => syncRoute({ force: true }), 120));
+    setInterval(() => syncRoute(), 6000);
+
+    syncRoute({ force: true });
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootstrapApp, { once: true });
+  } else {
+    bootstrapApp();
+  }
 })();
